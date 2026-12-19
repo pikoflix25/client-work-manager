@@ -1,8 +1,24 @@
 # Client Work Manager — Skills with Hamid
 
 A simple, clean PC app for social media managers. Your client data stays
-on your own PC (`client_data.json`) — no login, no third-party CRM, so no
-company can reach out to your clients.
+on your own PC in a fixed safe folder
+(`%APPDATA%\ClientWorkManager\client_data.json` on Windows) — no login,
+no third-party CRM, so no company can reach out to your clients.
+
+## What's new in v2.1.0
+
+- **Data can never be lost on update** — data now lives in a fixed
+  per-user folder (`%APPDATA%\ClientWorkManager` on Windows), NOT next to
+  the EXE. Download the new version anywhere (Downloads, Desktop, USB):
+  it always shows the same clients. Old data found next to the old EXE is
+  automatically copied into the safe folder on first run.
+- **Automatic backups** — one backup every day in
+  `AppData\ClientWorkManager\backups` (last 10 kept), plus sidebar
+  buttons: **Backup Data**, **Restore Backup**, **Export Backup File**
+  (one JSON file to keep in Google Drive / move to another PC),
+  **Import Backup File**, and **Open Data Folder**.
+- **Design polish** — bigger creative checkboxes with green tick, modern
+  buttons with hover effect, cleaner spacing.
 
 ## What's new in v2.0.0
 
@@ -42,8 +58,9 @@ company can reach out to your clients.
 ## Install
 
 Download `ClientWorkManager.exe` from the latest GitHub release and
-double-click. No Python needed. Keep `client_data.json` next to the app —
-that file is your data and your backup.
+double-click. No Python needed. The EXE can live anywhere — your data is
+saved separately in `%APPDATA%\ClientWorkManager`, so replacing the EXE
+never deletes your clients.
 
 Source mode: Python 3.11+, then `python app.py`
 (or double-click `Run_ClientWorkManager.bat`).
@@ -51,9 +68,14 @@ Source mode: Python 3.11+, then `python app.py`
 ## Updating
 
 When a new version is released, a gold banner appears at the top of the
-app: **Update Now**. Click it, the new version downloads next to the app,
-then close the old app and run the new file. Keep `client_data.json`
-next to the new app so your data stays safe.
+app: **Update Now**. Click it, the new version downloads, then close the
+old app and run the new file. Your data stays safe in the AppData folder
+and appears automatically — nothing to copy, nothing to move.
+
+Note on Gmail/Google sync: this version does not log in with Gmail.
+Automatic Google Sheet sync needs a Google OAuth app setup (separate
+step). Until then, use **Export Backup File** to keep a copy in Google
+Drive, and CSV export + Open Google Sheet for reports.
 
 ---
 Hamid Raza (Skills with Hamid) — 03213420224
