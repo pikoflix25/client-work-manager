@@ -272,11 +272,23 @@ def app_dir():
     return BASE_DIR
 
 
-def download_asset(asset, dest_dir=None, timeout=120):
+def update_filename(asset, version=None):
+    """Saved name for a downloaded update - NEVER the running EXE's name.
+
+    Windows locks the running ClientWorkManager.exe, so saving the update
+    under the asset's own name fails. Versioned name avoids the lock.
+    """
+    name = os.path.basename(str(asset.get("name") or "ClientWorkManager.exe"))
+    stem, ext = os.path.splitext(name)
+    if version:
+        return f"{stem}_v{str(version).lstrip('vV')}{ext}"
+    return f"{stem}_update{ext}"
+
+
+def download_asset(asset, dest_dir=None, timeout=120, version=None):
     """Download a release asset next to the app. Returns saved path."""
     dest_dir = dest_dir or app_dir()
-    name = os.path.basename(str(asset.get("name") or "ClientWorkManager-update"))
-    dest = os.path.join(dest_dir, name)
+    dest = os.path.join(dest_dir, update_filename(asset, version))
     request = urllib.request.Request(
         asset["browser_download_url"],
         headers={"User-Agent": f"ClientWorkManager/{config.VERSION}"},
@@ -1241,22 +1253,29 @@ def build_gui():
 
         def download_worker():
             try:
-                saved = download_asset(asset)
+                saved = download_asset(asset, version=new_version)
                 error = None
             except (urllib.error.URLError, OSError, KeyError) as exc:
                 saved, error = None, exc
-            root.after(0, lambda: on_download_done(saved, error, new_version))
+            root.after(0, lambda: on_download_done(saved, error, new_version, asset))
 
         threading.Thread(target=download_worker, daemon=True).start()
 
-    def on_download_done(saved, error, new_version):
+    def on_download_done(saved, error, new_version, asset=None):
         banner_btn.configure(state="normal", text=f"Update Karo  v{new_version}")
         if error is not None or not saved:
             status.set("Update download nahi ho saka.")
-            messagebox.showerror(
+            reason = f"{type(error).__name__}: {error}" if error else "unknown error"
+            open_browser = messagebox.askyesno(
                 config.APP_NAME,
-                "Update download nahi ho saka. Internet check kar ke "
-                "'Check for Updates' dobara dabao.")
+                "Update download nahi ho saka.\n\n"
+                f"Wajah: {reason}\n\n"
+                "Browser mein download karo? Yes dabao to download page "
+                "browser mein khul jayega, wahan se nayi file download kar lo.")
+            if open_browser:
+                url = (asset or {}).get("browser_download_url") or \
+                    f"https://github.com/{config.GITHUB_REPO}/releases/latest"
+                webbrowser.open(url)
             return
         status.set(f"Update v{new_version} download ho gaya.")
         messagebox.showinfo(
