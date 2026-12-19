@@ -9,6 +9,7 @@ Data is saved locally in client_data.json next to this file.
 No internet, no login, no third-party CRM - data stays on your PC.
 """
 
+import calendar as calendar_mod
 import csv
 import json
 import os
@@ -131,6 +132,26 @@ def set_day_work(data, day_iso, client_id, posts, reels, ad_run, report_sent, no
         "report_sent": bool(report_sent),
         "notes": str(notes).strip(),
     }
+
+
+def week_dates(anchor):
+    """Monday..Sunday dates of the week containing anchor."""
+    monday = anchor - timedelta(days=anchor.weekday())
+    return [monday + timedelta(days=i) for i in range(7)]
+
+
+def day_status(data, day_iso):
+    """'done' if every client worked that day, 'partial' if some, else 'none'."""
+    if not data["clients"]:
+        return "none"
+    worked = 0
+    for c in data["clients"]:
+        w = get_day_work(data, day_iso, c["id"])
+        if w["posts"] > 0 or w["reels"] > 0 or w["ad_run"]:
+            worked += 1
+    if worked == 0:
+        return "none"
+    return "done" if worked == len(data["clients"]) else "partial"
 
 
 def period_dates(kind, anchor):
@@ -308,19 +329,24 @@ def download_asset(asset, dest_dir=None, timeout=120, version=None):
 # GUI (tkinter, black / gold dashboard - Skills with Hamid branding)
 # ---------------------------------------------------------------------------
 
-BG = "#0a0a0a"
-SIDEBAR_BG = "#101010"
-CARD = "#171717"
-CARD_BORDER = "#2b2b2b"
-PANEL = "#1a1a1a"
-GOLD = "#d4af37"
-GOLD_BRIGHT = "#f0c94a"
-GOLD_DARK = "#8a6d1f"
-TEXT = "#f7f3e8"
-MUTED = "#a89f8d"
-FIELD_BG = "#202020"
-GREEN = "#43b581"
-RED = "#e05252"
+# Shining premium palette: deep navy base, vibrant gold + jewel accents
+BG = "#0b1026"
+SIDEBAR_BG = "#131c42"
+CARD = "#1a2450"
+CARD_BORDER = "#3b4c96"
+PANEL = "#26336b"
+GOLD = "#ffc93c"
+GOLD_BRIGHT = "#ffe873"
+GOLD_DARK = "#c9930a"
+TEXT = "#ffffff"
+MUTED = "#b9c6f2"
+FIELD_BG = "#101736"
+GREEN = "#2ee6a8"
+RED = "#ff6b81"
+TEAL = "#22d3ee"
+VIOLET = "#a78bfa"
+CORAL = "#ff7a59"
+ACCENTS = [GOLD, TEAL, VIOLET, CORAL, GREEN]
 
 # Skills with Hamid logo (circular badge, 256x256 PNG, base64) - embedded so
 # the single-file EXE needs no extra files.
@@ -645,8 +671,8 @@ def build_gui():
     style.configure("SidebarMuted.TLabel", background=SIDEBAR_BG, foreground=MUTED,
                     font=("Segoe UI", 9))
     style.configure("H1.TLabel", foreground=TEXT, font=("Segoe UI", 20, "bold"))
-    style.configure("H2.TLabel", foreground=GOLD, font=("Segoe UI", 13, "bold"))
-    style.configure("CardH2.TLabel", background=CARD, foreground=GOLD,
+    style.configure("H2.TLabel", foreground=TEAL, font=("Segoe UI", 13, "bold"))
+    style.configure("CardH2.TLabel", background=CARD, foreground=TEAL,
                     font=("Segoe UI", 12, "bold"))
     style.configure("StatNum.TLabel", background=CARD, foreground=GOLD_BRIGHT,
                     font=("Segoe UI", 28, "bold"))
@@ -674,10 +700,10 @@ def build_gui():
                     font=("Segoe UI", 10), padding=4)
     style.configure("Treeview", background=CARD, fieldbackground=CARD,
                     foreground=TEXT, font=("Segoe UI", 10), rowheight=30, borderwidth=0)
-    style.configure("Treeview.Heading", background="#000000", foreground=GOLD,
+    style.configure("Treeview.Heading", background=SIDEBAR_BG, foreground=GOLD_BRIGHT,
                     font=("Segoe UI", 10, "bold"), padding=(8, 6))
-    style.map("Treeview", background=[("selected", GOLD_DARK)],
-              foreground=[("selected", "#ffffff")])
+    style.map("Treeview", background=[("selected", PANEL)],
+              foreground=[("selected", GOLD_BRIGHT)])
     style.configure("Vertical.TScrollbar", background=PANEL, troughcolor=BG,
                     borderwidth=0, arrowcolor=GOLD)
 
@@ -736,16 +762,102 @@ def build_gui():
                 btn.configure(bg=GOLD, fg="#000000", activebackground=GOLD_BRIGHT,
                               activeforeground="#000000")
             else:
-                btn.configure(bg=SIDEBAR_BG, fg=TEXT, activebackground="#1e1e1e",
+                btn.configure(bg=SIDEBAR_BG, fg=TEXT, activebackground=PANEL,
                               activeforeground=GOLD_BRIGHT)
         if name == "dashboard":
             refresh_dashboard()
+        if name == "today":
+            refresh_week_strip()
+            refresh_today()
 
-    def make_card(parent, **kw):
-        outer = tk.Frame(parent, bg=CARD_BORDER, **kw)
+    def make_card(parent, accent=None, **kw):
+        outer = tk.Frame(parent, bg=accent or CARD_BORDER, **kw)
         inner = tk.Frame(outer, bg=CARD)
-        inner.pack(fill="both", expand=True, padx=1, pady=1)
+        pad = 2 if accent else 1
+        inner.pack(fill="both", expand=True, padx=pad, pady=pad)
         return outer, inner
+
+    # ---------------- Calendar date picker (stdlib only) ----------------
+    def open_calendar(current_iso, on_pick):
+        """Popup month calendar; clicking a date calls on_pick(date)."""
+        try:
+            start = date.fromisoformat(str(current_iso).strip())
+        except (ValueError, AttributeError):
+            start = date.today()
+        state = {"year": start.year, "month": start.month}
+        win = tk.Toplevel(root)
+        win.title("Date Select Karo")
+        win.configure(bg=BG)
+        win.transient(root)
+        win.resizable(False, False)
+        win.grab_set()
+        head = tk.Frame(win, bg=BG)
+        head.pack(fill="x", padx=10, pady=(10, 4))
+        prev_btn = tk.Button(head, text="◀", bg=PANEL, fg=GOLD_BRIGHT, relief="flat",
+                             font=("Segoe UI", 11, "bold"), cursor="hand2", bd=0,
+                             padx=10, pady=4, activebackground=GOLD, activeforeground="#000000")
+        prev_btn.pack(side="left")
+        title = tk.Label(head, bg=BG, fg=GOLD_BRIGHT, font=("Segoe UI", 12, "bold"))
+        title.pack(side="left", expand=True)
+        next_btn = tk.Button(head, text="▶", bg=PANEL, fg=GOLD_BRIGHT, relief="flat",
+                             font=("Segoe UI", 11, "bold"), cursor="hand2", bd=0,
+                             padx=10, pady=4, activebackground=GOLD, activeforeground="#000000")
+        next_btn.pack(side="right")
+        grid = tk.Frame(win, bg=BG)
+        grid.pack(padx=10, pady=(2, 6))
+        for i, dn in enumerate(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]):
+            tk.Label(grid, text=dn, bg=BG, fg=TEAL, width=5,
+                     font=("Segoe UI", 9, "bold")).grid(row=0, column=i, pady=2)
+        body = tk.Frame(win, bg=BG)
+        body.pack(padx=10, pady=(0, 4))
+        tk.Button(win, text="Aaj (Today)", bg=GOLD, fg="#000000", relief="flat",
+                  font=("Segoe UI", 10, "bold"), cursor="hand2", bd=0, padx=16, pady=6,
+                  activebackground=GOLD_BRIGHT,
+                  command=lambda: (on_pick(date.today()), win.destroy())).pack(pady=(2, 12))
+
+        def render():
+            for child in body.winfo_children():
+                child.destroy()
+            y, m = state["year"], state["month"]
+            title.configure(text=f"{calendar_mod.month_name[m]} {y}")
+            today = date.today()
+            for r, week in enumerate(calendar_mod.monthcalendar(y, m)):
+                for c, day_num in enumerate(week):
+                    if day_num == 0:
+                        tk.Label(body, text="", bg=BG, width=5).grid(row=r, column=c)
+                        continue
+                    d = date(y, m, day_num)
+                    if d == start:
+                        bgc, fgc = GOLD, "#000000"
+                    elif d == today:
+                        bgc, fgc = TEAL, "#000000"
+                    else:
+                        bgc, fgc = CARD, TEXT
+                    tk.Button(body, text=str(day_num), bg=bgc, fg=fgc, relief="flat",
+                              width=5, font=("Segoe UI", 10, "bold"), cursor="hand2", bd=0,
+                              pady=5, activebackground=GOLD_BRIGHT, activeforeground="#000000",
+                              command=lambda dd=d: (on_pick(dd), win.destroy())
+                              ).grid(row=r, column=c, padx=2, pady=2)
+
+        def shift(months):
+            m = state["month"] + months
+            state["year"] += (m - 1) // 12
+            state["month"] = (m - 1) % 12 + 1
+            render()
+
+        prev_btn.configure(command=lambda: shift(-1))
+        next_btn.configure(command=lambda: shift(1))
+        render()
+        win.update_idletasks()
+        x = root.winfo_rootx() + (root.winfo_width() - win.winfo_width()) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - win.winfo_height()) // 2
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+
+    def calendar_button(parent, get_iso, on_pick):
+        return tk.Button(parent, text="📅", bg=PANEL, fg=GOLD_BRIGHT, relief="flat",
+                         font=("Segoe UI", 11), cursor="hand2", bd=0, padx=8, pady=2,
+                         activebackground=GOLD, activeforeground="#000000",
+                         command=lambda: open_calendar(get_iso(), on_pick))
 
     # ---------------- Sidebar content ----------------
     logo_img = None
@@ -763,14 +875,14 @@ def build_gui():
     nav_items = [
         ("dashboard", "▦  Dashboard"),
         ("clients", "👥  Clients"),
-        ("today", "✔  Aaj ka Kaam"),
+        ("today", "📅  Week ka Kaam"),
         ("reports", "📊  Reports"),
     ]
     row = 3
     for view_name, label in nav_items:
         btn = tk.Button(sidebar, text=label, anchor="w", relief="flat",
                         bg=SIDEBAR_BG, fg=TEXT, font=("Segoe UI", 11, "bold"),
-                        activebackground="#1e1e1e", activeforeground=GOLD_BRIGHT,
+                        activebackground=PANEL, activeforeground=GOLD_BRIGHT,
                         padx=22, pady=11, cursor="hand2", bd=0, highlightthickness=0,
                         command=lambda n=view_name: show_view(n))
         btn.grid(row=row, column=0, sticky="we", padx=10, pady=3)
@@ -818,18 +930,19 @@ def build_gui():
     ]
     for i, (key, label) in enumerate(stat_defs):
         cards_row.columnconfigure(i, weight=1, uniform="stat")
-        outer, inner = make_card(cards_row)
+        accent = ACCENTS[i % len(ACCENTS)]
+        outer, inner = make_card(cards_row, accent=accent)
         outer.grid(row=0, column=i, sticky="nsew", padx=6, pady=4)
         var = tk.StringVar(value="0")
         stat_vars[key] = var
-        tk.Label(inner, textvariable=var, bg=CARD, fg=GOLD_BRIGHT,
+        tk.Label(inner, textvariable=var, bg=CARD, fg=accent,
                  font=("Segoe UI", 28, "bold")).pack(pady=(14, 0))
         tk.Label(inner, text=label, bg=CARD, fg=MUTED,
                  font=("Segoe UI", 8, "bold")).pack(pady=(0, 14))
-        # gold top accent
-        tk.Frame(inner, bg=GOLD, height=3).place(relx=0, rely=0, relwidth=1)
+        # glowing top accent strip
+        tk.Frame(inner, bg=accent, height=4).place(relx=0, rely=0, relwidth=1)
 
-    pending_outer, pending_inner = make_card(dash)
+    pending_outer, pending_inner = make_card(dash, accent=CORAL)
     pending_outer.grid(row=3, column=0, sticky="we", padx=24, pady=(14, 6))
     ttk.Label(pending_inner, text="Aaj ka kaam baqi hai", style="CardH2.TLabel").pack(
         anchor="w", padx=16, pady=(12, 4))
@@ -837,13 +950,13 @@ def build_gui():
                              justify="left", anchor="w")
     pending_label.pack(anchor="w", padx=16, pady=(0, 14))
 
-    actions_outer, actions_inner = make_card(dash)
+    actions_outer, actions_inner = make_card(dash, accent=TEAL)
     actions_outer.grid(row=4, column=0, sticky="we", padx=24, pady=6)
     ttk.Label(actions_inner, text="Quick Actions", style="CardH2.TLabel").pack(
         anchor="w", padx=16, pady=(12, 8))
     actions_row = tk.Frame(actions_inner, bg=CARD)
     actions_row.pack(anchor="w", padx=12, pady=(0, 14))
-    ttk.Button(actions_row, text="✔ Aaj ka Kaam Tick Karo", style="Gold.TButton",
+    ttk.Button(actions_row, text="📅 Week ka Kaam Tick Karo", style="Gold.TButton",
                command=lambda: show_view("today")).pack(side="left", padx=4)
     ttk.Button(actions_row, text="👥 Clients",
                command=lambda: show_view("clients")).pack(side="left", padx=4)
@@ -923,6 +1036,23 @@ def build_gui():
         entries[key] = e
     form_inner.columnconfigure(1, weight=1)
     form_inner.columnconfigure(3, weight=1)
+    # Calendar picker for Start Date
+    sd_old = entries["start_date"]
+    sd_info = sd_old.grid_info()
+    sd_old.destroy()
+    sd_frame = tk.Frame(form_inner, bg=CARD)
+    sd_frame.grid(row=sd_info["row"], column=sd_info["column"], sticky="we",
+                  padx=(0, 14), pady=4)
+    sd_entry = ttk.Entry(sd_frame)
+    sd_entry.pack(side="left", fill="x", expand=True)
+    entries["start_date"] = sd_entry
+
+    def _pick_start_date(d):
+        sd_entry.delete(0, "end")
+        sd_entry.insert(0, d.isoformat())
+
+    calendar_button(sd_frame, lambda: sd_entry.get(), _pick_start_date).pack(
+        side="left", padx=(6, 0))
 
     selected_id = {"value": None}
 
@@ -989,25 +1119,104 @@ def build_gui():
     ttk.Label(btns, text="List se client select kar ke edit karo, ya New dabaa kar naya add karo.",
               style="Muted.TLabel").pack(side="left", padx=12)
 
-    # ---------------- Today view ----------------
+    # ---------------- Week view (daily work, week-wise) ----------------
     today_view = tk.Frame(content, bg=BG)
     views["today"] = today_view
     today_view.columnconfigure(0, weight=1)
-    today_view.rowconfigure(2, weight=1)
-    ttk.Label(today_view, text="Aaj ka Kaam", style="H1.TLabel").grid(
-        row=0, column=0, sticky="w", padx=24, pady=(20, 6))
+    today_view.rowconfigure(4, weight=1)
+    ttk.Label(today_view, text="Week ka Kaam", style="H1.TLabel").grid(
+        row=0, column=0, sticky="w", padx=24, pady=(20, 2))
+    ttk.Label(today_view,
+              text="Din par click karo — us din ki uploading tick karo ya dekho ke kya upload hua tha.",
+              style="Muted.TLabel").grid(row=1, column=0, sticky="w", padx=24, pady=(0, 10))
 
-    date_row = tk.Frame(today_view, bg=BG)
-    date_row.grid(row=1, column=0, sticky="we", padx=24, pady=(0, 10))
-    ttk.Label(date_row, text="Date (YYYY-MM-DD):").pack(side="left")
+    week_state = {"monday": week_dates(date.today())[0], "selected": date.today()}
     date_var = tk.StringVar(value=date.today().isoformat())
-    ttk.Entry(date_row, textvariable=date_var, width=14).pack(side="left", padx=8)
-    ttk.Button(date_row, text="Aaj (Today)",
-               command=lambda: (date_var.set(date.today().isoformat()), refresh_today())
-               ).pack(side="left", padx=4)
-    ttk.Button(date_row, text="Load Date", command=lambda: refresh_today()).pack(side="left", padx=4)
-    ttk.Button(date_row, text="💾 Save Kaam", style="Gold.TButton",
+
+    week_nav = tk.Frame(today_view, bg=BG)
+    week_nav.grid(row=2, column=0, sticky="we", padx=24, pady=(0, 8))
+    ttk.Button(week_nav, text="◀ Pichla Week",
+               command=lambda: shift_week(-7)).pack(side="left", padx=(0, 6))
+    week_label = tk.Label(week_nav, bg=BG, fg=GOLD_BRIGHT,
+                          font=("Segoe UI", 12, "bold"))
+    week_label.pack(side="left", padx=8)
+    ttk.Button(week_nav, text="Agla Week ▶",
+               command=lambda: shift_week(7)).pack(side="left", padx=6)
+    ttk.Button(week_nav, text="Is Week", style="Gold.TButton",
+               command=lambda: select_day(date.today())).pack(side="left", padx=6)
+    calendar_button(week_nav, lambda: date_var.get(),
+                    lambda d: select_day(d)).pack(side="left", padx=6)
+    tk.Label(week_nav, text="Calendar se date select karo", bg=BG, fg=MUTED,
+             font=("Segoe UI", 9)).pack(side="left", padx=2)
+    ttk.Button(week_nav, text="💾 Save Kaam", style="Gold.TButton",
                command=lambda: save_today()).pack(side="right", padx=4)
+
+    week_strip = tk.Frame(today_view, bg=BG)
+    week_strip.grid(row=3, column=0, sticky="we", padx=18, pady=(0, 10))
+    for i in range(7):
+        week_strip.columnconfigure(i, weight=1, uniform="day")
+
+    day_heading = tk.Label(today_view, bg=BG, fg=TEAL, font=("Segoe UI", 13, "bold"))
+    # (gridded inside refresh_week_strip area below via canvas row offset)
+
+    def select_day(d):
+        week_state["selected"] = d
+        week_state["monday"] = week_dates(d)[0]
+        date_var.set(d.isoformat())
+        refresh_week_strip()
+        refresh_today()
+
+    def shift_week(days):
+        week_state["monday"] = week_state["monday"] + timedelta(days=days)
+        # keep selection inside the shown week (same weekday)
+        week_state["selected"] = week_state["selected"] + timedelta(days=days)
+        date_var.set(week_state["selected"].isoformat())
+        refresh_week_strip()
+        refresh_today()
+
+    def refresh_week_strip():
+        for child in week_strip.winfo_children():
+            child.destroy()
+        monday = week_state["monday"]
+        sunday = monday + timedelta(days=6)
+        week_label.configure(
+            text=f"{monday.strftime('%d %b')}  –  {sunday.strftime('%d %b %Y')}")
+        today = date.today()
+        for i, d in enumerate(week_dates(monday)):
+            iso = d.isoformat()
+            status_day = day_status(data, iso)
+            selected = d == week_state["selected"]
+            accent = GOLD if selected else (TEAL if d == today else CARD_BORDER)
+            outer, inner = make_card(week_strip, accent=accent)
+            outer.grid(row=0, column=i, sticky="nsew", padx=5, pady=3)
+            inner.configure(bg=PANEL if selected else CARD)
+            card_bg = PANEL if selected else CARD
+            mark, mark_fg = {"done": ("✓ Ho gaya", GREEN),
+                             "partial": ("● Kuch baqi", GOLD_BRIGHT),
+                             "none": ("○ Baqi hai", MUTED)}[status_day]
+            if d > today and status_day == "none":
+                mark, mark_fg = "○ Aanay wala", MUTED
+            widgets = [
+                tk.Label(inner, text=d.strftime("%a").upper(), bg=card_bg,
+                         fg=TEAL if d == today else MUTED,
+                         font=("Segoe UI", 9, "bold")),
+                tk.Label(inner, text=str(d.day), bg=card_bg,
+                         fg=GOLD_BRIGHT if selected else TEXT,
+                         font=("Segoe UI", 20, "bold")),
+                tk.Label(inner, text="AAJ" if d == today else d.strftime("%b"),
+                         bg=card_bg, fg=GOLD if d == today else MUTED,
+                         font=("Segoe UI", 8, "bold")),
+                tk.Label(inner, text=mark, bg=card_bg, fg=mark_fg,
+                         font=("Segoe UI", 8, "bold")),
+            ]
+            for wdg in widgets:
+                wdg.pack(pady=1)
+                wdg.bind("<Button-1>", lambda e, dd=d: select_day(dd))
+            inner.bind("<Button-1>", lambda e, dd=d: select_day(dd))
+        sel = week_state["selected"]
+        day_heading.configure(
+            text=f"{sel.strftime('%A, %d %B %Y')}" +
+                 ("  (Aaj)" if sel == today else "") + " ka kaam:")
 
     today_canvas = tk.Canvas(today_view, bg=BG, highlightthickness=0)
     today_scroll = ttk.Scrollbar(today_view, orient="vertical", command=today_canvas.yview)
@@ -1018,8 +1227,11 @@ def build_gui():
     today_canvas.bind("<Configure>",
                       lambda e: today_canvas.itemconfigure(today_window, width=e.width))
     today_canvas.configure(yscrollcommand=today_scroll.set)
-    today_canvas.grid(row=2, column=0, sticky="nsew", padx=(18, 0), pady=(0, 12))
-    today_scroll.grid(row=2, column=1, sticky="ns", pady=(0, 12), padx=(0, 8))
+    day_heading.grid(row=4, column=0, sticky="w", padx=24, pady=(0, 6))
+    today_view.rowconfigure(4, weight=0)
+    today_view.rowconfigure(5, weight=1)
+    today_canvas.grid(row=5, column=0, sticky="nsew", padx=(18, 0), pady=(0, 12))
+    today_scroll.grid(row=5, column=1, sticky="ns", pady=(0, 12), padx=(0, 8))
     today_canvas.bind_all("<MouseWheel>",
                           lambda e: today_canvas.yview_scroll(int(-e.delta / 120), "units"))
 
@@ -1037,9 +1249,10 @@ def build_gui():
             return
         for r, c in enumerate(data["clients"]):
             w = get_day_work(data, day_iso, c["id"])
-            outer, inner = make_card(today_inner)
+            outer, inner = make_card(today_inner, accent=ACCENTS[r % len(ACCENTS)])
             outer.grid(row=r, column=0, sticky="we", padx=6, pady=5)
-            tk.Label(inner, text=c.get("name", ""), bg=CARD, fg=GOLD_BRIGHT,
+            tk.Label(inner, text=c.get("name", ""), bg=CARD,
+                     fg=ACCENTS[r % len(ACCENTS)],
                      font=("Segoe UI", 12, "bold"), width=20, anchor="w").grid(
                 row=0, column=0, padx=(14, 8), pady=12, sticky="w")
             tk.Label(inner, text="Posts", bg=CARD, fg=MUTED,
@@ -1085,6 +1298,7 @@ def build_gui():
             set_day_work(data, day_iso, cid, p, rl, ad.get(), rep.get(), notes.get())
         save_data(data)
         refresh_dashboard()
+        refresh_week_strip()
         status.set(f"{day_iso} ka kaam save ho gaya.")
 
     # ---------------- Reports view ----------------
@@ -1112,6 +1326,8 @@ def build_gui():
              font=("Segoe UI", 10)).pack(side="left", padx=(14, 0))
     report_date = tk.StringVar(value=date.today().isoformat())
     ttk.Entry(rep_controls, textvariable=report_date, width=14).pack(side="left", padx=8)
+    calendar_button(rep_controls, lambda: report_date.get(),
+                    lambda d: report_date.set(d.isoformat())).pack(side="left", padx=(0, 4))
     ttk.Button(rep_controls, text="Report Banao", style="Gold.TButton",
                command=lambda: make_report()).pack(side="left", padx=8)
 
