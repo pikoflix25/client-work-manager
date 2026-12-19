@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """
-Client Work Manager - Skills with Hamid
-PC app for managing social media clients: client profiles, daily work
-checklist (posts, reels, ad, report), weekly/monthly reports with a
-copy-paste Roman Urdu summary, and CSV export for Google Sheets.
+Client Work Manager v2 - Skills with Hamid
+Simple, clean PC app for social media managers:
+- Dashboard with client cards (platforms, profile %, red/green status)
+- Smart To-Do list: add today's tasks, tick when done. If a client's
+  uploading is not done today, the app auto-creates a task and shows a
+  RED alert on that client. Uploading done = GREEN.
+- 30-day planner calendar: click any day to see/add that day's tasks.
+- Weekly / monthly reports with copy-paste English summary.
+- CSV export for Google Sheets. Auto-update via GitHub Releases.
 
 Data is saved locally in client_data.json next to this file.
-No internet, no login, no third-party CRM - data stays on your PC.
+No login, no third-party CRM - your client data stays on your PC.
 """
 
 import calendar as calendar_mod
@@ -35,9 +40,20 @@ CLIENT_FIELDS = [
     ("youtube", "YouTube Link"),
     ("package", "Package"),
     ("monthly_fee", "Monthly Fee (Rs)"),
-    ("start_date", "Start Date (YYYY-MM-DD)"),
+    ("start_date", "Start Date"),
     ("notes", "Notes"),
 ]
+
+# key, short label, full label, brand colour, is_main
+PLATFORMS = [
+    ("facebook", "f", "Facebook", "#1877f2", True),
+    ("instagram", "IG", "Instagram", "#e1306c", True),
+    ("tiktok", "TT", "TikTok", "#111111", True),
+    ("youtube", "YT", "YouTube", "#ff0000", False),
+]
+MAIN_PLATFORMS = [p[0] for p in PLATFORMS if p[4]]
+
+AUTO_TASK_TITLE = "Upload content on social media"
 
 
 # ---------------------------------------------------------------------------
@@ -64,7 +80,11 @@ def default_data():
         # daily_work: {"2026-12-19": {"1": {"posts": 1, "reels": 2,
         #              "ad_run": true, "report_sent": false, "notes": ""}}}
         "daily_work": {},
+        # tasks: [{"id": 1, "client_id": 1, "date": "2026-12-19",
+        #          "title": "...", "done": false, "auto": true}]
+        "tasks": [],
         "next_client_id": 2,
+        "next_task_id": 1,
     }
 
 
@@ -75,9 +95,13 @@ def load_data(path=DATA_PATH):
                 data = json.load(f)
             data.setdefault("clients", [])
             data.setdefault("daily_work", {})
+            data.setdefault("tasks", [])
             if "next_client_id" not in data:
                 ids = [c.get("id", 0) for c in data["clients"]]
                 data["next_client_id"] = (max(ids) + 1) if ids else 1
+            if "next_task_id" not in data:
+                ids = [t.get("id", 0) for t in data["tasks"]]
+                data["next_task_id"] = (max(ids) + 1) if ids else 1
             return data
         except (json.JSONDecodeError, OSError):
             pass
@@ -114,6 +138,14 @@ def delete_client(data, client_id):
     data["clients"] = [c for c in data["clients"] if c["id"] != client_id]
     for day in data["daily_work"].values():
         day.pop(str(client_id), None)
+    data["tasks"] = [t for t in data["tasks"] if t.get("client_id") != client_id]
+
+
+def get_client(data, client_id):
+    for c in data["clients"]:
+        if c["id"] == client_id:
+            return c
+    return None
 
 
 def get_day_work(data, day_iso, client_id):
@@ -134,24 +166,113 @@ def set_day_work(data, day_iso, client_id, posts, reels, ad_run, report_sent, no
     }
 
 
+# --- Profile completeness ---------------------------------------------------
+
+def profile_completeness(client):
+    """(percent, filled_main_count). 3 main platforms filled = 100%."""
+    filled = sum(1 for k in MAIN_PLATFORMS if str(client.get(k, "")).strip())
+    percent = round(filled * 100 / len(MAIN_PLATFORMS))
+    return percent, filled
+
+
+# --- Tasks ------------------------------------------------------------------
+
+def add_task(data, client_id, day_iso, title, auto=False):
+    task = {
+        "id": data["next_task_id"],
+        "client_id": client_id,
+        "date": day_iso,
+        "title": str(title).strip() or AUTO_TASK_TITLE,
+        "done": False,
+        "auto": bool(auto),
+    }
+    data["next_task_id"] += 1
+    data["tasks"].append(task)
+    return task
+
+
+def delete_task(data, task_id):
+    data["tasks"] = [t for t in data["tasks"] if t.get("id") != task_id]
+
+
+def set_task_done(data, task_id, done):
+    for t in data["tasks"]:
+        if t.get("id") == task_id:
+            t["done"] = bool(done)
+            return t
+    return None
+
+
+def tasks_for_day(data, day_iso, client_id=None):
+    out = [t for t in data["tasks"] if t.get("date") == day_iso]
+    if client_id is not None:
+        out = [t for t in out if t.get("client_id") == client_id]
+    return sorted(out, key=lambda t: (t.get("done", False), t.get("id", 0)))
+
+
+def uploading_done(data, client_id, day_iso):
+    """True if uploading recorded (posts/reels > 0) or an upload task ticked."""
+    w = get_day_work(data, day_iso, client_id)
+    if w["posts"] > 0 or w["reels"] > 0:
+        return True
+    for t in tasks_for_day(data, day_iso, client_id):
+        if t.get("done") and "upload" in t.get("title", "").lower():
+            return True
+    return False
+
+
+def client_status(data, client_id, day_iso):
+    """'green' if today's uploading is done, else 'red' (alert)."""
+    return "green" if uploading_done(data, client_id, day_iso) else "red"
+
+
+def ensure_auto_tasks(data, today_iso):
+    """Auto-create today's upload task for clients whose uploading is pending.
+
+    Returns list of newly created tasks. Idempotent per client per day.
+    """
+    created = []
+    for c in data["clients"]:
+        if uploading_done(data, c["id"], today_iso):
+            continue
+        exists = any(
+            t.get("auto") and t.get("client_id") == c["id"]
+            and t.get("date") == today_iso
+            for t in data["tasks"]
+        )
+        if not exists:
+            created.append(add_task(data, c["id"], today_iso,
+                                    AUTO_TASK_TITLE, auto=True))
+    return created
+
+
+def planner_month(data, year, month):
+    """30-day planner data: list of dicts, one per day of the month."""
+    days_in_month = calendar_mod.monthrange(year, month)[1]
+    out = []
+    for day_num in range(1, days_in_month + 1):
+        d = date(year, month, day_num)
+        iso = d.isoformat()
+        tasks = tasks_for_day(data, iso)
+        done = sum(1 for t in tasks if t.get("done"))
+        uploads = 0
+        for c in data["clients"]:
+            w = get_day_work(data, iso, c["id"])
+            uploads += w["posts"] + w["reels"]
+        out.append({
+            "date": d,
+            "iso": iso,
+            "tasks_total": len(tasks),
+            "tasks_done": done,
+            "uploads": uploads,
+        })
+    return out
+
+
 def week_dates(anchor):
     """Monday..Sunday dates of the week containing anchor."""
     monday = anchor - timedelta(days=anchor.weekday())
     return [monday + timedelta(days=i) for i in range(7)]
-
-
-def day_status(data, day_iso):
-    """'done' if every client worked that day, 'partial' if some, else 'none'."""
-    if not data["clients"]:
-        return "none"
-    worked = 0
-    for c in data["clients"]:
-        w = get_day_work(data, day_iso, c["id"])
-        if w["posts"] > 0 or w["reels"] > 0 or w["ad_run"]:
-            worked += 1
-    if worked == 0:
-        return "none"
-    return "done" if worked == len(data["clients"]) else "partial"
 
 
 def period_dates(kind, anchor):
@@ -188,19 +309,19 @@ def build_report(data, client_id, kind, anchor):
 
 def summary_text(client_name, kind, report):
     t = report["totals"]
-    period_ur = "is week" if kind == "weekly" else "is month"
+    period = "this week" if kind == "weekly" else "this month"
     lines = [
         "Assalam o Alaikum,",
         "",
-        f"{period_ur.capitalize()} {client_name} ke liye kaam ki report:",
-        f"- Posts upload: {t['posts']}",
-        f"- Reels upload: {t['reels']}",
-        f"- Ad chala: {t['ad_days']} din",
-        f"- Kaam walay din: {t['work_days']} din",
+        f"Here is the work report for {client_name} for {period}:",
+        f"- Posts uploaded: {t['posts']}",
+        f"- Reels uploaded: {t['reels']}",
+        f"- Ad running days: {t['ad_days']}",
+        f"- Working days: {t['work_days']}",
         "",
-        f"Period: {report['start'].strftime('%d %b %Y')} se {report['end'].strftime('%d %b %Y')} tak",
+        f"Period: {report['start'].strftime('%d %b %Y')} to {report['end'].strftime('%d %b %Y')}",
         "",
-        "Shukriya,",
+        "Thank you,",
         f"{config.CONTACT_NAME} ({config.BRAND})",
         config.CONTACT_PHONE,
     ]
@@ -323,33 +444,6 @@ def download_asset(asset, dest_dir=None, timeout=120, version=None):
                 f.write(chunk)
     os.replace(dest + ".part", dest)
     return dest
-
-
-# ---------------------------------------------------------------------------
-# GUI (tkinter, black / gold dashboard - Skills with Hamid branding)
-# ---------------------------------------------------------------------------
-
-# Shining premium palette: deep navy base, vibrant gold + jewel accents
-BG = "#0b1026"
-SIDEBAR_BG = "#131c42"
-CARD = "#1a2450"
-CARD_BORDER = "#3b4c96"
-PANEL = "#26336b"
-GOLD = "#ffc93c"
-GOLD_BRIGHT = "#ffe873"
-GOLD_DARK = "#c9930a"
-TEXT = "#ffffff"
-MUTED = "#b9c6f2"
-FIELD_BG = "#101736"
-GREEN = "#2ee6a8"
-RED = "#ff6b81"
-TEAL = "#22d3ee"
-VIOLET = "#a78bfa"
-CORAL = "#ff7a59"
-ACCENTS = [GOLD, TEAL, VIOLET, CORAL, GREEN]
-
-# Skills with Hamid logo (circular badge, 256x256 PNG, base64) - embedded so
-# the single-file EXE needs no extra files.
 LOGO_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAMAAABrrFhUAAADAFBMVEUDAgIAAAD4tyz6+fr8xzXv"
     "qCUYEwwpGAr91kv6uIozJQzlmRzq6enwp3RNNw7QiRrX1tbvpR1NKA/3yUn8yqf8w5fakxvlmyLK"
@@ -643,873 +737,859 @@ LOGO_B64 = (
 )
 
 
+# ---------------------------------------------------------------------------
+# GUI (tkinter, clean WHITE theme, black text, creative icons)
+# ---------------------------------------------------------------------------
+
+BG = "#f4f6fb"          # soft white-blue page background
+WHITE = "#ffffff"
+INK = "#111827"         # black text
+MUTED = "#6b7280"
+BORDER = "#e2e8f0"
+ACCENT = "#f59e0b"      # warm gold accent
+ACCENT_DARK = "#b45309"
+TEAL = "#0d9488"
+GREEN = "#16a34a"
+GREEN_BG = "#dcfce7"
+RED = "#dc2626"
+RED_BG = "#fee2e2"
+BLUE = "#2563eb"
+FIELD_BG = "#ffffff"
+SIDEBAR_BG = "#ffffff"
+NAV_ACTIVE_BG = "#111827"
+NAV_ACTIVE_FG = "#ffffff"
+
+FONT = "Segoe UI"
+F_TITLE = (FONT, 20, "bold")
+F_H = (FONT, 13, "bold")
+F_BODY = (FONT, 11)
+F_SMALL = (FONT, 9)
+F_SMALL_B = (FONT, 9, "bold")
+F_BIG_NUM = (FONT, 22, "bold")
+
+
 def build_gui():
     import tkinter as tk
     from tkinter import messagebox, ttk
 
     data = load_data()
+    today = date.today()
+    today_iso = today.isoformat()
+    if ensure_auto_tasks(data, today_iso):
+        save_data(data)
+
     root = tk.Tk()
-    root.title(f"{config.APP_NAME} v{config.APP_VERSION} - {config.BRAND}")
-    root.geometry("1180x760")
-    root.minsize(940, 600)
+    root.title(f"{config.APP_NAME} v{config.VERSION} - {config.BRAND}")
+    root.geometry("1280x820")
+    root.minsize(1024, 680)
     root.configure(bg=BG)
 
-    style = ttk.Style(root)
-    try:
-        style.theme_use("clam")
-    except tk.TclError:
-        pass
-    style.configure("TFrame", background=BG)
-    style.configure("Card.TFrame", background=CARD)
-    style.configure("Sidebar.TFrame", background=SIDEBAR_BG)
-    style.configure("TLabel", background=BG, foreground=TEXT, font=("Segoe UI", 10))
-    style.configure("Card.TLabel", background=CARD, foreground=TEXT, font=("Segoe UI", 10))
-    style.configure("Muted.TLabel", foreground=MUTED, font=("Segoe UI", 9))
-    style.configure("CardMuted.TLabel", background=CARD, foreground=MUTED, font=("Segoe UI", 9))
-    style.configure("Sidebar.TLabel", background=SIDEBAR_BG, foreground=TEXT,
-                    font=("Segoe UI", 10))
-    style.configure("SidebarMuted.TLabel", background=SIDEBAR_BG, foreground=MUTED,
-                    font=("Segoe UI", 9))
-    style.configure("H1.TLabel", foreground=TEXT, font=("Segoe UI", 20, "bold"))
-    style.configure("H2.TLabel", foreground=TEAL, font=("Segoe UI", 13, "bold"))
-    style.configure("CardH2.TLabel", background=CARD, foreground=TEAL,
-                    font=("Segoe UI", 12, "bold"))
-    style.configure("StatNum.TLabel", background=CARD, foreground=GOLD_BRIGHT,
-                    font=("Segoe UI", 28, "bold"))
-    style.configure("StatLabel.TLabel", background=CARD, foreground=MUTED,
-                    font=("Segoe UI", 9, "bold"))
-    style.configure("TButton", background=PANEL, foreground=GOLD,
-                    font=("Segoe UI", 10, "bold"), padding=(14, 7), borderwidth=0)
-    style.map("TButton", background=[("active", GOLD_DARK)],
-              foreground=[("active", "#000000")])
-    style.configure("Gold.TButton", background=GOLD, foreground="#000000",
-                    font=("Segoe UI", 10, "bold"), padding=(16, 8))
-    style.map("Gold.TButton", background=[("active", GOLD_BRIGHT)])
-    style.configure("TEntry", fieldbackground=FIELD_BG, foreground=TEXT,
-                    insertcolor=GOLD, font=("Segoe UI", 10), borderwidth=1, padding=5,
-                    bordercolor=CARD_BORDER, lightcolor=CARD_BORDER,
-                    darkcolor=CARD_BORDER)
-    style.map("TEntry", bordercolor=[("focus", GOLD)])
-    style.configure("TCheckbutton", background=CARD, foreground=TEXT,
-                    font=("Segoe UI", 10))
-    style.map("TCheckbutton", background=[("active", CARD)])
-    style.configure("TRadiobutton", background=CARD, foreground=TEXT,
-                    font=("Segoe UI", 10))
-    style.map("TRadiobutton", background=[("active", CARD)])
-    style.configure("TCombobox", fieldbackground=FIELD_BG, foreground=TEXT,
-                    font=("Segoe UI", 10), padding=4)
-    style.configure("Treeview", background=CARD, fieldbackground=CARD,
-                    foreground=TEXT, font=("Segoe UI", 10), rowheight=30, borderwidth=0)
-    style.configure("Treeview.Heading", background=SIDEBAR_BG, foreground=GOLD_BRIGHT,
-                    font=("Segoe UI", 10, "bold"), padding=(8, 6))
-    style.map("Treeview", background=[("selected", PANEL)],
-              foreground=[("selected", GOLD_BRIGHT)])
-    style.configure("Vertical.TScrollbar", background=PANEL, troughcolor=BG,
-                    borderwidth=0, arrowcolor=GOLD)
+    state = {
+        "view": "dashboard",
+        "planner_year": today.year,
+        "planner_month": today.month,
+        "selected_day": today,
+        "selected_client_id": data["clients"][0]["id"] if data["clients"] else None,
+        "update_release": None,
+    }
 
-    status = tk.StringVar(value="Tayyar hai. Aaj ka kaam tick kar ke Save dabao.")
+    # ---------- small widget helpers ----------
+    def card(parent, **kw):
+        return tk.Frame(parent, bg=WHITE, highlightbackground=BORDER,
+                        highlightthickness=1, **kw)
 
-    # ---------------- Layout: sidebar + main ----------------
-    root.columnconfigure(1, weight=1)
-    root.rowconfigure(0, weight=1)
+    def label(parent, text, font=F_BODY, fg=INK, bg=WHITE, **kw):
+        return tk.Label(parent, text=text, font=font, fg=fg, bg=bg, **kw)
 
-    sidebar = tk.Frame(root, bg=SIDEBAR_BG, width=238)
-    sidebar.grid(row=0, column=0, sticky="ns")
-    sidebar.grid_propagate(False)
-    sidebar.columnconfigure(0, weight=1)
+    def big_button(parent, text, command, bg=INK, fg=WHITE, font=(FONT, 11, "bold")):
+        b = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
+                      font=font, relief="flat", padx=16, pady=9,
+                      activebackground=ACCENT, activeforeground=WHITE,
+                      cursor="hand2", bd=0)
+        return b
 
-    main = tk.Frame(root, bg=BG)
-    main.grid(row=0, column=1, sticky="nsew")
-    main.columnconfigure(0, weight=1)
-    main.rowconfigure(1, weight=1)
+    def ghost_button(parent, text, command, fg=INK):
+        return tk.Button(parent, text=text, command=command, bg=WHITE, fg=fg,
+                         font=(FONT, 10, "bold"), relief="flat", padx=12, pady=7,
+                         highlightbackground=BORDER, highlightthickness=1,
+                         activebackground="#f1f5f9", cursor="hand2", bd=0)
 
-    # Update banner (hidden until a newer version is found)
-    banner = tk.Frame(main, bg=GOLD)
-    banner_text = tk.Label(banner, bg=GOLD, fg="#000000",
-                           font=("Segoe UI", 11, "bold"))
-    banner_text.pack(side="left", padx=16, pady=9)
-    banner_btn = tk.Button(banner, text="Update Karo", bg="#000000", fg=GOLD_BRIGHT,
-                           font=("Segoe UI", 10, "bold"), relief="flat",
-                           activebackground="#222222", activeforeground=GOLD_BRIGHT,
-                           padx=16, pady=5, cursor="hand2", bd=0, highlightthickness=0)
-    banner_btn.pack(side="right", padx=(6, 14), pady=6)
-    banner_close = tk.Button(banner, text="✕", bg=GOLD, fg="#000000",
-                             font=("Segoe UI", 10, "bold"), relief="flat",
-                             activebackground=GOLD_BRIGHT, cursor="hand2", bd=0, highlightthickness=0,
-                             command=lambda: banner.grid_remove())
-    banner_close.pack(side="right", pady=6)
+    def entry(parent, width=30):
+        return tk.Entry(parent, width=width, font=F_BODY, bg=FIELD_BG, fg=INK,
+                        relief="flat", highlightbackground=BORDER,
+                        highlightthickness=1, highlightcolor=ACCENT,
+                        insertbackground=INK)
 
-    content = tk.Frame(main, bg=BG)
-    content.grid(row=1, column=0, sticky="nsew")
-    content.columnconfigure(0, weight=1)
-    content.rowconfigure(0, weight=1)
+    def platform_badges(parent, client, bg=WHITE):
+        """Coloured circles F / IG / TT / YT; grey when link missing."""
+        row = tk.Frame(parent, bg=bg)
+        for key, short, _full, colour, _main in PLATFORMS:
+            filled = bool(str(client.get(key, "")).strip())
+            c = tk.Canvas(row, width=30, height=30, bg=bg, highlightthickness=0)
+            c.create_oval(2, 2, 28, 28, fill=colour if filled else "#e5e7eb",
+                          outline="")
+            c.create_text(15, 15, text=short, fill=WHITE if filled else "#9ca3af",
+                          font=(FONT, 8, "bold"))
+            c.pack(side="left", padx=2)
+        return row
 
-    status_bar = tk.Label(main, textvariable=status, bg=BG, fg=MUTED,
-                          font=("Segoe UI", 9), anchor="w")
-    status_bar.grid(row=2, column=0, sticky="we", padx=22, pady=(2, 10))
+    def completeness_bar(parent, client, width=170):
+        percent, _filled = profile_completeness(client)
+        wrap = tk.Frame(parent, bg=WHITE)
+        label(wrap, f"Profile {percent}% complete", font=F_SMALL_B,
+              fg=GREEN if percent == 100 else ACCENT_DARK).pack(anchor="w")
+        bar = tk.Canvas(wrap, width=width, height=10, bg="#e5e7eb",
+                        highlightthickness=0)
+        bar.create_rectangle(0, 0, width, 10, fill="#e5e7eb", outline="")
+        if percent:
+            bar.create_rectangle(0, 0, width * percent / 100, 10,
+                                 fill=GREEN if percent == 100 else ACCENT,
+                                 outline="")
+        bar.pack(anchor="w", pady=(2, 0))
+        return wrap
 
-    views = {}
-    nav_buttons = {}
+    def status_badge(parent, status):
+        if status == "green":
+            return tk.Label(parent, text="  ✓ Uploading done  ", font=F_SMALL_B,
+                            bg=GREEN_BG, fg=GREEN, padx=6, pady=3)
+        return tk.Label(parent, text="  ! Uploading pending  ", font=F_SMALL_B,
+                        bg=RED_BG, fg=RED, padx=6, pady=3)
 
-    def show_view(name):
-        for view_name, frame in views.items():
-            if view_name == name:
-                frame.grid(row=0, column=0, sticky="nsew")
-            else:
-                frame.grid_remove()
-        for view_name, btn in nav_buttons.items():
-            if view_name == name:
-                btn.configure(bg=GOLD, fg="#000000", activebackground=GOLD_BRIGHT,
-                              activeforeground="#000000")
-            else:
-                btn.configure(bg=SIDEBAR_BG, fg=TEXT, activebackground=PANEL,
-                              activeforeground=GOLD_BRIGHT)
-        if name == "dashboard":
-            refresh_dashboard()
-        if name == "today":
-            refresh_week_strip()
-            refresh_today()
-
-    def make_card(parent, accent=None, **kw):
-        outer = tk.Frame(parent, bg=accent or CARD_BORDER, **kw)
-        inner = tk.Frame(outer, bg=CARD)
-        pad = 2 if accent else 1
-        inner.pack(fill="both", expand=True, padx=pad, pady=pad)
-        return outer, inner
-
-    # ---------------- Calendar date picker (stdlib only) ----------------
-    def open_calendar(current_iso, on_pick):
-        """Popup month calendar; clicking a date calls on_pick(date)."""
+    # ---------- calendar popup (white) ----------
+    def open_calendar(parent_entry, initial=None, on_pick=None):
         try:
-            start = date.fromisoformat(str(current_iso).strip())
+            cur = date.fromisoformat(parent_entry.get().strip())
         except (ValueError, AttributeError):
-            start = date.today()
-        state = {"year": start.year, "month": start.month}
+            cur = initial or date.today()
         win = tk.Toplevel(root)
-        win.title("Date Select Karo")
-        win.configure(bg=BG)
-        win.transient(root)
+        win.title("Select date")
+        win.configure(bg=WHITE)
         win.resizable(False, False)
+        win.transient(root)
         win.grab_set()
-        head = tk.Frame(win, bg=BG)
-        head.pack(fill="x", padx=10, pady=(10, 4))
-        prev_btn = tk.Button(head, text="◀", bg=PANEL, fg=GOLD_BRIGHT, relief="flat",
-                             font=("Segoe UI", 11, "bold"), cursor="hand2", bd=0,
-                             padx=10, pady=4, activebackground=GOLD, activeforeground="#000000")
-        prev_btn.pack(side="left")
-        title = tk.Label(head, bg=BG, fg=GOLD_BRIGHT, font=("Segoe UI", 12, "bold"))
-        title.pack(side="left", expand=True)
-        next_btn = tk.Button(head, text="▶", bg=PANEL, fg=GOLD_BRIGHT, relief="flat",
-                             font=("Segoe UI", 11, "bold"), cursor="hand2", bd=0,
-                             padx=10, pady=4, activebackground=GOLD, activeforeground="#000000")
-        next_btn.pack(side="right")
-        grid = tk.Frame(win, bg=BG)
-        grid.pack(padx=10, pady=(2, 6))
-        for i, dn in enumerate(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]):
-            tk.Label(grid, text=dn, bg=BG, fg=TEAL, width=5,
-                     font=("Segoe UI", 9, "bold")).grid(row=0, column=i, pady=2)
-        body = tk.Frame(win, bg=BG)
-        body.pack(padx=10, pady=(0, 4))
-        tk.Button(win, text="Aaj (Today)", bg=GOLD, fg="#000000", relief="flat",
-                  font=("Segoe UI", 10, "bold"), cursor="hand2", bd=0, padx=16, pady=6,
-                  activebackground=GOLD_BRIGHT,
-                  command=lambda: (on_pick(date.today()), win.destroy())).pack(pady=(2, 12))
+        view = {"year": cur.year, "month": cur.month}
 
         def render():
-            for child in body.winfo_children():
-                child.destroy()
-            y, m = state["year"], state["month"]
-            title.configure(text=f"{calendar_mod.month_name[m]} {y}")
-            today = date.today()
-            for r, week in enumerate(calendar_mod.monthcalendar(y, m)):
-                for c, day_num in enumerate(week):
-                    if day_num == 0:
-                        tk.Label(body, text="", bg=BG, width=5).grid(row=r, column=c)
-                        continue
-                    d = date(y, m, day_num)
-                    if d == start:
-                        bgc, fgc = GOLD, "#000000"
-                    elif d == today:
-                        bgc, fgc = TEAL, "#000000"
-                    else:
-                        bgc, fgc = CARD, TEXT
-                    tk.Button(body, text=str(day_num), bg=bgc, fg=fgc, relief="flat",
-                              width=5, font=("Segoe UI", 10, "bold"), cursor="hand2", bd=0,
-                              pady=5, activebackground=GOLD_BRIGHT, activeforeground="#000000",
-                              command=lambda dd=d: (on_pick(dd), win.destroy())
-                              ).grid(row=r, column=c, padx=2, pady=2)
+            for w in win.winfo_children():
+                w.destroy()
+            head = tk.Frame(win, bg=WHITE)
+            head.pack(fill="x", padx=10, pady=8)
+            ghost_button(head, "◀", lambda: shift(-1)).pack(side="left")
+            label(head, f"{calendar_mod.month_name[view['month']]} {view['year']}",
+                  font=F_H).pack(side="left", expand=True)
+            ghost_button(head, "▶", lambda: shift(1)).pack(side="right")
+            grid = tk.Frame(win, bg=WHITE)
+            grid.pack(padx=10, pady=(0, 6))
+            for i, dn in enumerate(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]):
+                label(grid, dn, font=F_SMALL_B, fg=MUTED).grid(row=0, column=i, padx=2, pady=2)
+            first_wd, ndays = calendar_mod.monthrange(view["year"], view["month"])
+            r, col = 1, first_wd
+            for dnum in range(1, ndays + 1):
+                d = date(view["year"], view["month"], dnum)
+                is_today = d == date.today()
+                is_sel = d == cur
+                b = tk.Button(
+                    grid, text=str(dnum), width=4, font=F_BODY, relief="flat",
+                    bd=0, cursor="hand2",
+                    bg=ACCENT if is_sel else (TEAL if is_today else WHITE),
+                    fg=WHITE if (is_sel or is_today) else INK,
+                    activebackground="#fef3c7",
+                    command=lambda dd=d: pick(dd))
+                b.grid(row=r, column=col, padx=2, pady=2)
+                col += 1
+                if col > 6:
+                    col = 0
+                    r += 1
+            big_button(win, "Today", lambda: pick(date.today()),
+                       bg=TEAL).pack(pady=(2, 10))
 
-        def shift(months):
-            m = state["month"] + months
-            state["year"] += (m - 1) // 12
-            state["month"] = (m - 1) % 12 + 1
+        def shift(delta):
+            m = view["month"] + delta
+            y = view["year"] + (m - 1) // 12
+            view["month"] = (m - 1) % 12 + 1
+            view["year"] = y
             render()
 
-        prev_btn.configure(command=lambda: shift(-1))
-        next_btn.configure(command=lambda: shift(1))
+        def pick(d):
+            if parent_entry is not None:
+                parent_entry.delete(0, "end")
+                parent_entry.insert(0, d.isoformat())
+            win.destroy()
+            if on_pick:
+                on_pick(d)
+
         render()
         win.update_idletasks()
         x = root.winfo_rootx() + (root.winfo_width() - win.winfo_width()) // 2
-        y = root.winfo_rooty() + (root.winfo_height() - win.winfo_height()) // 2
+        y = root.winfo_rooty() + 120
         win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
 
-    def calendar_button(parent, get_iso, on_pick):
-        return tk.Button(parent, text="📅", bg=PANEL, fg=GOLD_BRIGHT, relief="flat",
-                         font=("Segoe UI", 11), cursor="hand2", bd=0, padx=8, pady=2,
-                         activebackground=GOLD, activeforeground="#000000",
-                         command=lambda: open_calendar(get_iso(), on_pick))
+    # ---------- layout: sidebar + content ----------
+    sidebar = tk.Frame(root, bg=SIDEBAR_BG, width=230,
+                       highlightbackground=BORDER, highlightthickness=1)
+    sidebar.pack(side="left", fill="y")
+    sidebar.pack_propagate(False)
 
-    # ---------------- Sidebar content ----------------
-    logo_img = None
     try:
         logo_img = tk.PhotoImage(data=LOGO_B64).subsample(2, 2)  # 128x128
-        tk.Label(sidebar, image=logo_img, bg=SIDEBAR_BG).grid(
-            row=0, column=0, pady=(22, 6))
+        tk.Label(sidebar, image=logo_img, bg=SIDEBAR_BG).pack(pady=(18, 4))
+        root._logo_img = logo_img
     except tk.TclError:
-        logo_img = None
-    tk.Label(sidebar, text=config.APP_NAME, bg=SIDEBAR_BG, fg=GOLD_BRIGHT,
-             font=("Segoe UI", 14, "bold")).grid(row=1, column=0, padx=12)
-    tk.Label(sidebar, text=config.BRAND, bg=SIDEBAR_BG, fg=MUTED,
-             font=("Segoe UI", 9)).grid(row=2, column=0, pady=(0, 18))
+        pass
+    label(sidebar, config.APP_NAME, font=(FONT, 14, "bold"), bg=SIDEBAR_BG).pack()
+    label(sidebar, config.BRAND, font=F_SMALL, fg=MUTED, bg=SIDEBAR_BG).pack(pady=(0, 16))
 
-    nav_items = [
-        ("dashboard", "▦  Dashboard"),
-        ("clients", "👥  Clients"),
-        ("today", "📅  Week ka Kaam"),
-        ("reports", "📊  Reports"),
-    ]
-    row = 3
-    for view_name, label in nav_items:
-        btn = tk.Button(sidebar, text=label, anchor="w", relief="flat",
-                        bg=SIDEBAR_BG, fg=TEXT, font=("Segoe UI", 11, "bold"),
-                        activebackground=PANEL, activeforeground=GOLD_BRIGHT,
-                        padx=22, pady=11, cursor="hand2", bd=0, highlightthickness=0,
-                        command=lambda n=view_name: show_view(n))
-        btn.grid(row=row, column=0, sticky="we", padx=10, pady=3)
-        nav_buttons[view_name] = btn
-        row += 1
+    nav_buttons = {}
+    NAV = [("dashboard", "▦  Dashboard"), ("planner", "✓  To-Do Planner"),
+           ("clients", "◉  Clients"), ("reports", "▤  Reports")]
+    for key, text in NAV:
+        b = tk.Button(sidebar, text=text, font=(FONT, 12, "bold"), relief="flat",
+                      bd=0, cursor="hand2", anchor="w", padx=22, pady=12,
+                      command=lambda k=key: show_view(k))
+        b.pack(fill="x", padx=12, pady=3)
+        nav_buttons[key] = b
 
-    sidebar.rowconfigure(row, weight=1)
-    row += 1
-    tk.Button(sidebar, text="⟳  Check for Updates", relief="flat",
-              bg=PANEL, fg=GOLD, font=("Segoe UI", 10, "bold"),
-              activebackground=GOLD_DARK, activeforeground="#000000",
-              padx=14, pady=9, cursor="hand2", bd=0, highlightthickness=0,
-              command=lambda: check_for_updates(manual=True)).grid(
-        row=row, column=0, sticky="we", padx=14, pady=(6, 4))
-    row += 1
-    tk.Label(sidebar, text=f"v{config.VERSION}", bg=SIDEBAR_BG, fg=MUTED,
-             font=("Segoe UI", 9)).grid(row=row, column=0)
-    row += 1
-    tk.Label(sidebar, text=f"{config.CONTACT_NAME}\n{config.CONTACT_PHONE}",
-             bg=SIDEBAR_BG, fg=MUTED, font=("Segoe UI", 9),
-             justify="center").grid(row=row, column=0, pady=(4, 16))
+    tk.Frame(sidebar, bg=SIDEBAR_BG).pack(expand=True, fill="both")
+    ghost_button(sidebar, "⟳  Check for Updates",
+                 lambda: check_updates(manual=True)).pack(fill="x", padx=12, pady=4)
+    label(sidebar, f"v{config.VERSION}", font=F_SMALL, fg=MUTED,
+          bg=SIDEBAR_BG).pack()
+    label(sidebar, f"{config.CONTACT_NAME}\n{config.CONTACT_PHONE}",
+          font=F_SMALL, fg=MUTED, bg=SIDEBAR_BG, justify="center").pack(pady=(2, 16))
 
-    # ---------------- Dashboard view ----------------
-    dash = tk.Frame(content, bg=BG)
-    views["dashboard"] = dash
-    dash.columnconfigure(0, weight=1)
+    main = tk.Frame(root, bg=BG)
+    main.pack(side="left", expand=True, fill="both")
 
-    dash_head = tk.Frame(dash, bg=BG)
-    dash_head.grid(row=0, column=0, sticky="we", padx=24, pady=(20, 4))
-    ttk.Label(dash_head, text="Dashboard", style="H1.TLabel").pack(side="left")
-    dash_date = tk.Label(dash_head, bg=BG, fg=MUTED, font=("Segoe UI", 10))
-    dash_date.pack(side="left", padx=14, pady=(10, 0))
-    ttk.Label(dash, text="Aaj ka kaam, is week ki progress aur pending clients — sab ek nazar mein.",
-              style="Muted.TLabel").grid(row=1, column=0, sticky="w", padx=24, pady=(0, 14))
+    banner = tk.Frame(main, bg=ACCENT)
+    banner_label = tk.Label(banner, text="", font=(FONT, 11, "bold"),
+                            bg=ACCENT, fg=WHITE)
+    banner_label.pack(side="left", padx=16, pady=10)
+    banner_btn = tk.Button(banner, text="Update Now", font=(FONT, 11, "bold"),
+                           bg=INK, fg=WHITE, relief="flat", bd=0, padx=16,
+                           pady=6, cursor="hand2",
+                           command=lambda: start_update_download())
+    banner_btn.pack(side="right", padx=(0, 8), pady=6)
+    tk.Button(banner, text="✕", font=F_BODY, bg=ACCENT, fg=WHITE, relief="flat",
+              bd=0, cursor="hand2", command=banner.pack_forget).pack(
+                  side="right", padx=(0, 4))
 
-    cards_row = tk.Frame(dash, bg=BG)
-    cards_row.grid(row=2, column=0, sticky="we", padx=18)
-    stat_vars = {}
-    stat_defs = [
-        ("clients", "TOTAL CLIENTS"),
-        ("posts_today", "AAJ POSTS"),
-        ("reels_today", "AAJ REELS"),
-        ("ads_today", "ADS AAJ"),
-        ("week_total", "IS WEEK POSTS+REELS"),
-    ]
-    for i, (key, label) in enumerate(stat_defs):
-        cards_row.columnconfigure(i, weight=1, uniform="stat")
-        accent = ACCENTS[i % len(ACCENTS)]
-        outer, inner = make_card(cards_row, accent=accent)
-        outer.grid(row=0, column=i, sticky="nsew", padx=6, pady=4)
-        var = tk.StringVar(value="0")
-        stat_vars[key] = var
-        tk.Label(inner, textvariable=var, bg=CARD, fg=accent,
-                 font=("Segoe UI", 28, "bold")).pack(pady=(14, 0))
-        tk.Label(inner, text=label, bg=CARD, fg=MUTED,
-                 font=("Segoe UI", 8, "bold")).pack(pady=(0, 14))
-        # glowing top accent strip
-        tk.Frame(inner, bg=accent, height=4).place(relx=0, rely=0, relwidth=1)
+    content = tk.Frame(main, bg=BG)
+    content.pack(expand=True, fill="both")
 
-    pending_outer, pending_inner = make_card(dash, accent=CORAL)
-    pending_outer.grid(row=3, column=0, sticky="we", padx=24, pady=(14, 6))
-    ttk.Label(pending_inner, text="Aaj ka kaam baqi hai", style="CardH2.TLabel").pack(
-        anchor="w", padx=16, pady=(12, 4))
-    pending_label = tk.Label(pending_inner, bg=CARD, fg=TEXT, font=("Segoe UI", 10),
-                             justify="left", anchor="w")
-    pending_label.pack(anchor="w", padx=16, pady=(0, 14))
+    status_bar = tk.Label(main, text="Ready.", font=F_SMALL, fg=MUTED, bg=BG,
+                          anchor="w")
+    status_bar.pack(fill="x", padx=18, pady=(0, 8))
 
-    actions_outer, actions_inner = make_card(dash, accent=TEAL)
-    actions_outer.grid(row=4, column=0, sticky="we", padx=24, pady=6)
-    ttk.Label(actions_inner, text="Quick Actions", style="CardH2.TLabel").pack(
-        anchor="w", padx=16, pady=(12, 8))
-    actions_row = tk.Frame(actions_inner, bg=CARD)
-    actions_row.pack(anchor="w", padx=12, pady=(0, 14))
-    ttk.Button(actions_row, text="📅 Week ka Kaam Tick Karo", style="Gold.TButton",
-               command=lambda: show_view("today")).pack(side="left", padx=4)
-    ttk.Button(actions_row, text="👥 Clients",
-               command=lambda: show_view("clients")).pack(side="left", padx=4)
-    ttk.Button(actions_row, text="📊 Weekly Report",
-               command=lambda: show_view("reports")).pack(side="left", padx=4)
-    ttk.Button(actions_row, text="Export CSV",
-               command=lambda: do_export()).pack(side="left", padx=4)
-    ttk.Button(actions_row, text="Open Google Sheet",
-               command=lambda: webbrowser.open(config.GOOGLE_SHEET_URL)).pack(side="left", padx=4)
+    def set_status(text):
+        status_bar.configure(text=text)
 
-    def refresh_dashboard():
-        today_iso = date.today().isoformat()
-        dash_date.configure(text=date.today().strftime("%A, %d %B %Y"))
-        posts = reels = ads = 0
-        pending = []
-        for c in data["clients"]:
-            w = get_day_work(data, today_iso, c["id"])
-            posts += w["posts"]
-            reels += w["reels"]
-            ads += 1 if w["ad_run"] else 0
-            if w["posts"] == 0 and w["reels"] == 0 and not w["ad_run"]:
-                pending.append(c.get("name", ""))
-        week_posts = week_reels = 0
-        for c in data["clients"]:
-            rep = build_report(data, c["id"], "weekly", date.today())
-            week_posts += rep["totals"]["posts"]
-            week_reels += rep["totals"]["reels"]
-        stat_vars["clients"].set(str(len(data["clients"])))
-        stat_vars["posts_today"].set(str(posts))
-        stat_vars["reels_today"].set(str(reels))
-        stat_vars["ads_today"].set(str(ads))
-        stat_vars["week_total"].set(str(week_posts + week_reels))
-        if not data["clients"]:
-            pending_label.configure(
-                text="Abhi koi client nahi. Clients mein ja kar pehla client add karo.",
-                fg=MUTED)
-        elif pending:
-            pending_label.configure(
-                text="⏳  " + ", ".join(pending) +
-                     "\nIn clients ka aaj ka kaam abhi tick nahi hua.",
-                fg=TEXT)
-        else:
-            pending_label.configure(
-                text="✅  Sab clients ka aaj ka kaam ho gaya hai. Zabardast!",
-                fg=GREEN)
+    def clear_content():
+        for w in content.winfo_children():
+            w.destroy()
 
-    # ---------------- Clients view ----------------
-    clients_view = tk.Frame(content, bg=BG)
-    views["clients"] = clients_view
-    clients_view.columnconfigure(0, weight=1)
-    clients_view.rowconfigure(1, weight=1)
-    ttk.Label(clients_view, text="Clients", style="H1.TLabel").grid(
-        row=0, column=0, sticky="w", padx=24, pady=(20, 10))
+    def page_title(text, subtitle=""):
+        head = tk.Frame(content, bg=BG)
+        head.pack(fill="x", padx=22, pady=(18, 6))
+        tk.Label(head, text=text, font=F_TITLE, fg=INK, bg=BG).pack(anchor="w")
+        if subtitle:
+            tk.Label(head, text=subtitle, font=F_BODY, fg=MUTED, bg=BG).pack(anchor="w")
+        return head
 
-    tree_outer, tree_inner = make_card(clients_view)
-    tree_outer.grid(row=1, column=0, sticky="nsew", padx=24, pady=(0, 10))
-    tree = ttk.Treeview(tree_inner, columns=("name", "whatsapp", "package", "fee"),
-                        show="headings", height=8)
-    for col, label, width in [("name", "Client Name", 240), ("whatsapp", "WhatsApp", 180),
-                              ("package", "Package", 300), ("fee", "Monthly Fee", 150)]:
-        tree.heading(col, text=label)
-        tree.column(col, width=width)
-    tree.pack(fill="both", expand=True, padx=2, pady=2)
+    def scrollable(parent):
+        canvas = tk.Canvas(parent, bg=BG, highlightthickness=0)
+        vsb = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg=BG)
+        inner.bind("<Configure>",
+                   lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>",
+                    lambda e: canvas.itemconfigure(win_id, width=e.width))
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side="left", expand=True, fill="both")
+        vsb.pack(side="right", fill="y")
+        canvas.bind_all("<MouseWheel>",
+                        lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+        return inner
 
-    form_outer, form_inner = make_card(clients_view)
-    form_outer.grid(row=2, column=0, sticky="we", padx=24, pady=(0, 8))
-    ttk.Label(form_inner, text="Client Details", style="CardH2.TLabel").grid(
-        row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(10, 4))
-    entries = {}
-    for i, (key, label) in enumerate(CLIENT_FIELDS):
-        r, c = divmod(i, 2)
-        tk.Label(form_inner, text=label, bg=CARD, fg=MUTED,
-                 font=("Segoe UI", 9)).grid(row=r + 1, column=c * 2, sticky="e",
-                                            padx=(14, 6), pady=4)
-        e = ttk.Entry(form_inner, width=34)
-        e.grid(row=r + 1, column=c * 2 + 1, sticky="we", padx=(0, 14), pady=4)
-        entries[key] = e
-    form_inner.columnconfigure(1, weight=1)
-    form_inner.columnconfigure(3, weight=1)
-    # Calendar picker for Start Date
-    sd_old = entries["start_date"]
-    sd_info = sd_old.grid_info()
-    sd_old.destroy()
-    sd_frame = tk.Frame(form_inner, bg=CARD)
-    sd_frame.grid(row=sd_info["row"], column=sd_info["column"], sticky="we",
-                  padx=(0, 14), pady=4)
-    sd_entry = ttk.Entry(sd_frame)
-    sd_entry.pack(side="left", fill="x", expand=True)
-    entries["start_date"] = sd_entry
+    # ---------- Dashboard ----------
+    def view_dashboard():
+        ensure_auto_tasks(data, today_iso)
+        page_title("Dashboard", f"Today: {today.strftime('%A, %d %B %Y')}")
+        body = scrollable(content)
 
-    def _pick_start_date(d):
-        sd_entry.delete(0, "end")
-        sd_entry.insert(0, d.isoformat())
+        uploads_today = sum(
+            get_day_work(data, today_iso, c["id"])["posts"]
+            + get_day_work(data, today_iso, c["id"])["reels"]
+            for c in data["clients"])
+        alerts = sum(1 for c in data["clients"]
+                     if client_status(data, c["id"], today_iso) == "red")
+        tasks_today = tasks_for_day(data, today_iso)
+        tasks_done = sum(1 for t in tasks_today if t.get("done"))
 
-    calendar_button(sd_frame, lambda: sd_entry.get(), _pick_start_date).pack(
-        side="left", padx=(6, 0))
-
-    selected_id = {"value": None}
-
-    def refresh_clients():
-        tree.delete(*tree.get_children())
-        for c in data["clients"]:
-            tree.insert("", "end", iid=str(c["id"]),
-                        values=(c.get("name", ""), c.get("whatsapp", ""),
-                                c.get("package", ""), c.get("monthly_fee", "")))
-        refresh_today()
-        refresh_report_clients()
-        refresh_dashboard()
-
-    def clear_form():
-        selected_id["value"] = None
-        for e in entries.values():
-            e.delete(0, "end")
-
-    def on_select(_event=None):
-        sel = tree.selection()
-        if not sel:
-            return
-        cid = int(sel[0])
-        selected_id["value"] = cid
-        for c in data["clients"]:
-            if c["id"] == cid:
-                for key, _l in CLIENT_FIELDS:
-                    entries[key].delete(0, "end")
-                    entries[key].insert(0, c.get(key, ""))
-
-    tree.bind("<<TreeviewSelect>>", on_select)
-
-    def save_client():
-        fields = {k: e.get() for k, e in entries.items()}
-        if not fields["name"].strip():
-            messagebox.showwarning(config.APP_NAME, "Client ka naam lazmi hai.")
-            return
-        if selected_id["value"] is None:
-            add_client(data, fields)
-        else:
-            update_client(data, selected_id["value"], fields)
-        save_data(data)
-        clear_form()
-        refresh_clients()
-        status.set("Client save ho gaya.")
-
-    def remove_client():
-        if selected_id["value"] is None:
-            messagebox.showinfo(config.APP_NAME, "Pehle list se client select karo.")
-            return
-        if messagebox.askyesno(config.APP_NAME, "Ye client delete kar dun?"):
-            delete_client(data, selected_id["value"])
-            save_data(data)
-            clear_form()
-            refresh_clients()
-            status.set("Client delete ho gaya.")
-
-    btns = tk.Frame(clients_view, bg=BG)
-    btns.grid(row=3, column=0, sticky="we", padx=24, pady=(2, 12))
-    ttk.Button(btns, text="Save Client", style="Gold.TButton",
-               command=save_client).pack(side="left", padx=(0, 6))
-    ttk.Button(btns, text="New / Clear", command=clear_form).pack(side="left", padx=6)
-    ttk.Button(btns, text="Delete Client", command=remove_client).pack(side="left", padx=6)
-    ttk.Label(btns, text="List se client select kar ke edit karo, ya New dabaa kar naya add karo.",
-              style="Muted.TLabel").pack(side="left", padx=12)
-
-    # ---------------- Week view (daily work, week-wise) ----------------
-    today_view = tk.Frame(content, bg=BG)
-    views["today"] = today_view
-    today_view.columnconfigure(0, weight=1)
-    today_view.rowconfigure(4, weight=1)
-    ttk.Label(today_view, text="Week ka Kaam", style="H1.TLabel").grid(
-        row=0, column=0, sticky="w", padx=24, pady=(20, 2))
-    ttk.Label(today_view,
-              text="Din par click karo — us din ki uploading tick karo ya dekho ke kya upload hua tha.",
-              style="Muted.TLabel").grid(row=1, column=0, sticky="w", padx=24, pady=(0, 10))
-
-    week_state = {"monday": week_dates(date.today())[0], "selected": date.today()}
-    date_var = tk.StringVar(value=date.today().isoformat())
-
-    week_nav = tk.Frame(today_view, bg=BG)
-    week_nav.grid(row=2, column=0, sticky="we", padx=24, pady=(0, 8))
-    ttk.Button(week_nav, text="◀ Pichla Week",
-               command=lambda: shift_week(-7)).pack(side="left", padx=(0, 6))
-    week_label = tk.Label(week_nav, bg=BG, fg=GOLD_BRIGHT,
-                          font=("Segoe UI", 12, "bold"))
-    week_label.pack(side="left", padx=8)
-    ttk.Button(week_nav, text="Agla Week ▶",
-               command=lambda: shift_week(7)).pack(side="left", padx=6)
-    ttk.Button(week_nav, text="Is Week", style="Gold.TButton",
-               command=lambda: select_day(date.today())).pack(side="left", padx=6)
-    calendar_button(week_nav, lambda: date_var.get(),
-                    lambda d: select_day(d)).pack(side="left", padx=6)
-    tk.Label(week_nav, text="Calendar se date select karo", bg=BG, fg=MUTED,
-             font=("Segoe UI", 9)).pack(side="left", padx=2)
-    ttk.Button(week_nav, text="💾 Save Kaam", style="Gold.TButton",
-               command=lambda: save_today()).pack(side="right", padx=4)
-
-    week_strip = tk.Frame(today_view, bg=BG)
-    week_strip.grid(row=3, column=0, sticky="we", padx=18, pady=(0, 10))
-    for i in range(7):
-        week_strip.columnconfigure(i, weight=1, uniform="day")
-
-    day_heading = tk.Label(today_view, bg=BG, fg=TEAL, font=("Segoe UI", 13, "bold"))
-    # (gridded inside refresh_week_strip area below via canvas row offset)
-
-    def select_day(d):
-        week_state["selected"] = d
-        week_state["monday"] = week_dates(d)[0]
-        date_var.set(d.isoformat())
-        refresh_week_strip()
-        refresh_today()
-
-    def shift_week(days):
-        week_state["monday"] = week_state["monday"] + timedelta(days=days)
-        # keep selection inside the shown week (same weekday)
-        week_state["selected"] = week_state["selected"] + timedelta(days=days)
-        date_var.set(week_state["selected"].isoformat())
-        refresh_week_strip()
-        refresh_today()
-
-    def refresh_week_strip():
-        for child in week_strip.winfo_children():
-            child.destroy()
-        monday = week_state["monday"]
-        sunday = monday + timedelta(days=6)
-        week_label.configure(
-            text=f"{monday.strftime('%d %b')}  –  {sunday.strftime('%d %b %Y')}")
-        today = date.today()
-        for i, d in enumerate(week_dates(monday)):
-            iso = d.isoformat()
-            status_day = day_status(data, iso)
-            selected = d == week_state["selected"]
-            accent = GOLD if selected else (TEAL if d == today else CARD_BORDER)
-            outer, inner = make_card(week_strip, accent=accent)
-            outer.grid(row=0, column=i, sticky="nsew", padx=5, pady=3)
-            inner.configure(bg=PANEL if selected else CARD)
-            card_bg = PANEL if selected else CARD
-            mark, mark_fg = {"done": ("✓ Ho gaya", GREEN),
-                             "partial": ("● Kuch baqi", GOLD_BRIGHT),
-                             "none": ("○ Baqi hai", MUTED)}[status_day]
-            if d > today and status_day == "none":
-                mark, mark_fg = "○ Aanay wala", MUTED
-            widgets = [
-                tk.Label(inner, text=d.strftime("%a").upper(), bg=card_bg,
-                         fg=TEAL if d == today else MUTED,
-                         font=("Segoe UI", 9, "bold")),
-                tk.Label(inner, text=str(d.day), bg=card_bg,
-                         fg=GOLD_BRIGHT if selected else TEXT,
-                         font=("Segoe UI", 20, "bold")),
-                tk.Label(inner, text="AAJ" if d == today else d.strftime("%b"),
-                         bg=card_bg, fg=GOLD if d == today else MUTED,
-                         font=("Segoe UI", 8, "bold")),
-                tk.Label(inner, text=mark, bg=card_bg, fg=mark_fg,
-                         font=("Segoe UI", 8, "bold")),
-            ]
-            for wdg in widgets:
-                wdg.pack(pady=1)
-                wdg.bind("<Button-1>", lambda e, dd=d: select_day(dd))
-            inner.bind("<Button-1>", lambda e, dd=d: select_day(dd))
-        sel = week_state["selected"]
-        day_heading.configure(
-            text=f"{sel.strftime('%A, %d %B %Y')}" +
-                 ("  (Aaj)" if sel == today else "") + " ka kaam:")
-
-    today_canvas = tk.Canvas(today_view, bg=BG, highlightthickness=0)
-    today_scroll = ttk.Scrollbar(today_view, orient="vertical", command=today_canvas.yview)
-    today_inner = tk.Frame(today_canvas, bg=BG)
-    today_inner.bind("<Configure>",
-                     lambda e: today_canvas.configure(scrollregion=today_canvas.bbox("all")))
-    today_window = today_canvas.create_window((0, 0), window=today_inner, anchor="nw")
-    today_canvas.bind("<Configure>",
-                      lambda e: today_canvas.itemconfigure(today_window, width=e.width))
-    today_canvas.configure(yscrollcommand=today_scroll.set)
-    day_heading.grid(row=4, column=0, sticky="w", padx=24, pady=(0, 6))
-    today_view.rowconfigure(4, weight=0)
-    today_view.rowconfigure(5, weight=1)
-    today_canvas.grid(row=5, column=0, sticky="nsew", padx=(18, 0), pady=(0, 12))
-    today_scroll.grid(row=5, column=1, sticky="ns", pady=(0, 12), padx=(0, 8))
-    today_canvas.bind_all("<MouseWheel>",
-                          lambda e: today_canvas.yview_scroll(int(-e.delta / 120), "units"))
-
-    today_widgets = {}
-
-    def refresh_today():
-        for child in today_inner.winfo_children():
-            child.destroy()
-        today_widgets.clear()
-        today_inner.columnconfigure(0, weight=1)
-        day_iso = date_var.get().strip()
-        if not data["clients"]:
-            ttk.Label(today_inner, text="Koi client nahi. Clients mein ja kar pehle client add karo.",
-                      style="Muted.TLabel").grid(row=0, column=0, padx=14, pady=14, sticky="w")
-            return
-        for r, c in enumerate(data["clients"]):
-            w = get_day_work(data, day_iso, c["id"])
-            outer, inner = make_card(today_inner, accent=ACCENTS[r % len(ACCENTS)])
-            outer.grid(row=r, column=0, sticky="we", padx=6, pady=5)
-            tk.Label(inner, text=c.get("name", ""), bg=CARD,
-                     fg=ACCENTS[r % len(ACCENTS)],
-                     font=("Segoe UI", 12, "bold"), width=20, anchor="w").grid(
-                row=0, column=0, padx=(14, 8), pady=12, sticky="w")
-            tk.Label(inner, text="Posts", bg=CARD, fg=MUTED,
-                     font=("Segoe UI", 9)).grid(row=0, column=1, padx=(8, 4))
-            posts = tk.Spinbox(inner, from_=0, to=99, width=5,
-                               bg=FIELD_BG, fg=TEXT, insertbackground=GOLD,
-                               buttonbackground=PANEL, relief="flat",
-                               font=("Segoe UI", 11))
-            posts.delete(0, "end"); posts.insert(0, w["posts"])
-            posts.grid(row=0, column=2, padx=(0, 10), pady=12)
-            tk.Label(inner, text="Reels", bg=CARD, fg=MUTED,
-                     font=("Segoe UI", 9)).grid(row=0, column=3, padx=(4, 4))
-            reels = tk.Spinbox(inner, from_=0, to=99, width=5,
-                               bg=FIELD_BG, fg=TEXT, insertbackground=GOLD,
-                               buttonbackground=PANEL, relief="flat",
-                               font=("Segoe UI", 11))
-            reels.delete(0, "end"); reels.insert(0, w["reels"])
-            reels.grid(row=0, column=4, padx=(0, 10), pady=12)
-            ad = tk.BooleanVar(value=w["ad_run"])
-            ttk.Checkbutton(inner, text="Ad Run", variable=ad).grid(
-                row=0, column=5, padx=6, pady=12)
-            rep = tk.BooleanVar(value=w["report_sent"])
-            ttk.Checkbutton(inner, text="Report Sent", variable=rep).grid(
-                row=0, column=6, padx=6, pady=12)
-            notes = ttk.Entry(inner, width=26)
-            notes.insert(0, w["notes"])
-            notes.grid(row=0, column=7, padx=(8, 14), pady=12, sticky="we")
-            inner.columnconfigure(7, weight=1)
-            today_widgets[c["id"]] = (posts, reels, ad, rep, notes)
-
-    def save_today():
-        day_iso = date_var.get().strip()
-        try:
-            date.fromisoformat(day_iso)
-        except ValueError:
-            messagebox.showwarning(config.APP_NAME, "Date sahi likho: YYYY-MM-DD")
-            return
-        for cid, (posts, reels, ad, rep, notes) in today_widgets.items():
-            try:
-                p, rl = int(posts.get() or 0), int(reels.get() or 0)
-            except ValueError:
-                p, rl = 0, 0
-            set_day_work(data, day_iso, cid, p, rl, ad.get(), rep.get(), notes.get())
-        save_data(data)
-        refresh_dashboard()
-        refresh_week_strip()
-        status.set(f"{day_iso} ka kaam save ho gaya.")
-
-    # ---------------- Reports view ----------------
-    reports_view = tk.Frame(content, bg=BG)
-    views["reports"] = reports_view
-    reports_view.columnconfigure(0, weight=1)
-    reports_view.rowconfigure(2, weight=1)
-    ttk.Label(reports_view, text="Reports", style="H1.TLabel").grid(
-        row=0, column=0, sticky="w", padx=24, pady=(20, 10))
-
-    rep_outer, rep_inner = make_card(reports_view)
-    rep_outer.grid(row=1, column=0, sticky="we", padx=24, pady=(0, 10))
-    rep_controls = tk.Frame(rep_inner, bg=CARD)
-    rep_controls.pack(fill="x", padx=14, pady=12)
-    tk.Label(rep_controls, text="Client:", bg=CARD, fg=TEXT,
-             font=("Segoe UI", 10)).pack(side="left")
-    report_client = ttk.Combobox(rep_controls, state="readonly", width=26)
-    report_client.pack(side="left", padx=8)
-    kind_var = tk.StringVar(value="weekly")
-    ttk.Radiobutton(rep_controls, text="Weekly", variable=kind_var,
-                    value="weekly").pack(side="left", padx=6)
-    ttk.Radiobutton(rep_controls, text="Monthly", variable=kind_var,
-                    value="monthly").pack(side="left", padx=6)
-    tk.Label(rep_controls, text="Date (YYYY-MM-DD):", bg=CARD, fg=TEXT,
-             font=("Segoe UI", 10)).pack(side="left", padx=(14, 0))
-    report_date = tk.StringVar(value=date.today().isoformat())
-    ttk.Entry(rep_controls, textvariable=report_date, width=14).pack(side="left", padx=8)
-    calendar_button(rep_controls, lambda: report_date.get(),
-                    lambda d: report_date.set(d.isoformat())).pack(side="left", padx=(0, 4))
-    ttk.Button(rep_controls, text="Report Banao", style="Gold.TButton",
-               command=lambda: make_report()).pack(side="left", padx=8)
-
-    text_outer, text_inner = make_card(reports_view)
-    text_outer.grid(row=2, column=0, sticky="nsew", padx=24, pady=(0, 10))
-    report_text = tk.Text(text_inner, bg=CARD, fg=TEXT, insertbackground=GOLD,
-                          font=("Consolas", 10), wrap="word", height=20,
-                          relief="flat", padx=12, pady=10)
-    report_text.pack(fill="both", expand=True)
-
-    def refresh_report_clients():
-        names = [c.get("name", "") for c in data["clients"]]
-        report_client["values"] = names
-        if names and not report_client.get():
-            report_client.current(0)
-
-    def make_report():
-        name = report_client.get()
-        client = next((c for c in data["clients"] if c.get("name") == name), None)
-        if client is None:
-            messagebox.showinfo(config.APP_NAME, "Pehle client select karo.")
-            return
-        try:
-            anchor = date.fromisoformat(report_date.get().strip())
-        except ValueError:
-            messagebox.showwarning(config.APP_NAME, "Date sahi likho: YYYY-MM-DD")
-            return
-        kind = kind_var.get()
-        report = build_report(data, client["id"], kind, anchor)
-        t = report["totals"]
-        title = "WEEKLY REPORT" if kind == "weekly" else "MONTHLY REPORT"
-        lines = [
-            f"{title} - {name}",
-            f"Period: {report['start'].isoformat()} se {report['end'].isoformat()} tak",
-            "",
-            f"Total Posts: {t['posts']}   Total Reels: {t['reels']}   "
-            f"Ad walay din: {t['ad_days']}   Report walay din: {t['report_days']}   "
-            f"Kaam walay din: {t['work_days']}",
-            "",
-            "Din ba din:",
+        stats = tk.Frame(body, bg=BG)
+        stats.pack(fill="x", padx=22, pady=10)
+        stat_defs = [
+            ("Total Clients", len(data["clients"]), BLUE),
+            ("Uploads Today", uploads_today, TEAL),
+            ("Tasks Done Today", f"{tasks_done}/{len(tasks_today)}", ACCENT_DARK),
+            ("Pending Alerts", alerts, RED if alerts else GREEN),
         ]
-        for d in report["days"]:
-            w = d["work"]
-            mark = "OK " if d["worked"] else "-- "
-            lines.append(
-                f"{mark}{d['date'].strftime('%a %d %b')}: posts {w['posts']}, "
-                f"reels {w['reels']}, ad {'haan' if w['ad_run'] else 'nahi'}, "
-                f"report {'bheji' if w['report_sent'] else 'nahi'}"
-                + (f"  ({w['notes']})" if w["notes"] else ""))
-        lines += ["", "-" * 50, "Client ko bhejne wali summary (Copy dabao):", "",
-                  summary_text(name, kind, report)]
-        report_text.delete("1.0", "end")
-        report_text.insert("1.0", "\n".join(lines))
-        status.set("Report tayyar hai.")
+        for i, (title, value, colour) in enumerate(stat_defs):
+            c = card(stats)
+            c.grid(row=0, column=i, sticky="nsew", padx=6)
+            stats.columnconfigure(i, weight=1)
+            tk.Frame(c, bg=colour, height=5).pack(fill="x")
+            label(c, str(value), font=F_BIG_NUM, fg=colour).pack(pady=(10, 0))
+            label(c, title, font=F_SMALL_B, fg=MUTED).pack(pady=(0, 12))
 
-    def copy_report():
-        text = report_text.get("1.0", "end").strip()
-        marker = "Client ko bhejne wali summary (Copy dabao):"
-        if marker in text:
-            text = text.split(marker, 1)[1].strip()
-        if not text:
-            messagebox.showinfo(config.APP_NAME, "Pehle report banao.")
-            return
-        root.clipboard_clear()
-        root.clipboard_append(text)
-        status.set("Summary copy ho gayi - WhatsApp par paste kar do.")
+        if alerts:
+            alert_bar = tk.Frame(body, bg=RED_BG, highlightbackground=RED,
+                                 highlightthickness=1)
+            alert_bar.pack(fill="x", padx=28, pady=(4, 8))
+            tk.Label(alert_bar,
+                     text=f"⚠  {alerts} client(s) uploading pending today — "
+                          "open To-Do Planner and complete the upload task.",
+                     font=(FONT, 11, "bold"), bg=RED_BG, fg=RED).pack(
+                         anchor="w", padx=14, pady=10)
 
-    rep_btns = tk.Frame(reports_view, bg=BG)
-    rep_btns.grid(row=3, column=0, sticky="we", padx=24, pady=(0, 12))
-    ttk.Button(rep_btns, text="Copy Summary", style="Gold.TButton",
-               command=copy_report).pack(side="left", padx=(0, 6))
-    ttk.Button(rep_btns, text="Export CSV (Google Sheet ke liye)",
-               command=lambda: do_export()).pack(side="left", padx=6)
-    ttk.Button(rep_btns, text="Open Google Sheet",
-               command=lambda: webbrowser.open(config.GOOGLE_SHEET_URL)).pack(side="left", padx=6)
+        label(body, "Your Clients", font=F_H, bg=BG).pack(
+            anchor="w", padx=28, pady=(8, 6))
+        if not data["clients"]:
+            label(body, "No clients yet. Go to Clients and add your first client.",
+                  fg=MUTED, bg=BG).pack(anchor="w", padx=28)
+        grid = tk.Frame(body, bg=BG)
+        grid.pack(fill="x", padx=22, pady=(0, 20))
+        for i, client in enumerate(data["clients"]):
+            status = client_status(data, client["id"], today_iso)
+            c = tk.Frame(grid, bg=WHITE,
+                         highlightbackground=RED if status == "red" else GREEN,
+                         highlightthickness=2)
+            c.grid(row=i // 2, column=i % 2, sticky="nsew", padx=6, pady=6)
+            grid.columnconfigure(i % 2, weight=1)
+            top = tk.Frame(c, bg=WHITE)
+            top.pack(fill="x", padx=16, pady=(14, 2))
+            label(top, client.get("name", ""), font=(FONT, 15, "bold")).pack(side="left")
+            status_badge(top, status).pack(side="right")
+            sub = client.get("package", "") or "Social Media"
+            if client.get("whatsapp"):
+                sub += f"   •   WhatsApp {client['whatsapp']}"
+            label(c, sub, font=F_SMALL, fg=MUTED).pack(anchor="w", padx=16)
+            platform_badges(c, client).pack(anchor="w", padx=14, pady=8)
+            completeness_bar(c, client).pack(anchor="w", padx=16)
+            ctasks = tasks_for_day(data, today_iso, client["id"])
+            cdone = sum(1 for t in ctasks if t.get("done"))
+            w = get_day_work(data, today_iso, client["id"])
+            label(c, f"Today: {cdone}/{len(ctasks)} tasks done  •  "
+                     f"{w['posts']} posts, {w['reels']} reels"
+                     + ("  •  Ad running" if w["ad_run"] else ""),
+                  font=F_SMALL, fg=MUTED).pack(anchor="w", padx=16, pady=(8, 4))
+            ghost_button(c, "Open Today's Tasks →",
+                         lambda cid=client["id"]: open_planner_day(today, cid)
+                         ).pack(anchor="w", padx=16, pady=(2, 14))
 
-    def do_export():
-        paths = export_csv(data)
-        status.set("CSV export ho gaya: " + ", ".join(os.path.basename(p) for p in paths))
-        messagebox.showinfo(
-            config.APP_NAME,
-            "Export tayyar hai:\n" + "\n".join(paths) +
-            "\n\nGoogle Sheet khol kar File > Import se ye CSV files upload kar do, "
-            "ya data copy-paste kar do.")
+    def open_planner_day(day, client_id=None):
+        state["selected_day"] = day
+        state["planner_year"] = day.year
+        state["planner_month"] = day.month
+        if client_id is not None:
+            state["selected_client_id"] = client_id
+        show_view("planner")
 
-    # ---------------- Auto-update ----------------
-    pending_update = {"release": None, "version": None}
+    # ---------- To-Do Planner (30-day) ----------
+    def view_planner():
+        ensure_auto_tasks(data, today_iso)
+        page_title("To-Do Planner",
+                   "Click any day to see and add tasks. Tick a task when it is done.")
+        body = scrollable(content)
 
-    def check_for_updates(manual=False):
-        if manual:
-            status.set("Update check ho raha hai...")
+        # month navigation
+        nav = tk.Frame(body, bg=BG)
+        nav.pack(fill="x", padx=28, pady=(6, 8))
+        ghost_button(nav, "◀  Previous Month",
+                     lambda: shift_month(-1)).pack(side="left")
+        tk.Label(nav, text=f"{calendar_mod.month_name[state['planner_month']]} "
+                           f"{state['planner_year']}",
+                 font=(FONT, 15, "bold"), fg=INK, bg=BG).pack(
+                     side="left", expand=True)
+        ghost_button(nav, "This Month",
+                     lambda: open_planner_day(today)).pack(side="right", padx=(0, 8))
+        ghost_button(nav, "Next Month  ▶",
+                     lambda: shift_month(1)).pack(side="right")
 
+        # calendar grid
+        cal_card = card(body)
+        cal_card.pack(fill="x", padx=28, pady=(0, 12))
+        grid = tk.Frame(cal_card, bg=WHITE)
+        grid.pack(fill="x", padx=12, pady=12)
+        for i, dn in enumerate(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]):
+            label(grid, dn, font=F_SMALL_B, fg=MUTED).grid(row=0, column=i, pady=(0, 6))
+            grid.columnconfigure(i, weight=1)
+        month_days = planner_month(data, state["planner_year"],
+                                   state["planner_month"])
+        first_wd = month_days[0]["date"].weekday()
+        for idx, info in enumerate(month_days):
+            pos = first_wd + idx
+            r, col = 1 + pos // 7, pos % 7
+            d = info["date"]
+            is_today = d == today
+            is_sel = d == state["selected_day"]
+            if info["tasks_total"] and info["tasks_done"] == info["tasks_total"]:
+                dot, dot_fg = "● all done", GREEN
+            elif info["tasks_total"]:
+                dot, dot_fg = f"● {info['tasks_done']}/{info['tasks_total']} tasks", RED
+            elif info["uploads"]:
+                dot, dot_fg = f"● {info['uploads']} uploads", TEAL
+            else:
+                dot, dot_fg = "○", "#cbd5e1"
+            cell = tk.Button(
+                grid, text=f"{d.day}\n{dot}", font=(FONT, 10, "bold"),
+                relief="flat", bd=0, cursor="hand2", height=2,
+                bg=INK if is_sel else ("#fef3c7" if is_today else WHITE),
+                fg=WHITE if is_sel else INK,
+                activebackground="#fef3c7",
+                command=lambda dd=d: open_planner_day(dd))
+            cell.grid(row=r, column=col, sticky="nsew", padx=3, pady=3)
+
+        # selected day panel
+        sel = state["selected_day"]
+        sel_iso = sel.isoformat()
+        label(body, f"Tasks — {sel.strftime('%A, %d %B %Y')}"
+              + ("  (Today)" if sel == today else ""),
+              font=F_H, bg=BG).pack(anchor="w", padx=28, pady=(4, 6))
+
+        # add task row
+        add_card = card(body)
+        add_card.pack(fill="x", padx=28, pady=(0, 10))
+        add_row = tk.Frame(add_card, bg=WHITE)
+        add_row.pack(fill="x", padx=14, pady=12)
+        label(add_row, "Add task:", font=F_SMALL_B).pack(side="left")
+        client_names = [c.get("name", "") for c in data["clients"]] or ["—"]
+        client_var = tk.StringVar(value=client_names[0])
+        if state["selected_client_id"] is not None:
+            sc = get_client(data, state["selected_client_id"])
+            if sc:
+                client_var.set(sc.get("name", client_names[0]))
+        combo = ttk.Combobox(add_row, textvariable=client_var,
+                             values=client_names, state="readonly", width=20,
+                             font=F_BODY)
+        combo.pack(side="left", padx=8)
+        title_entry = entry(add_row, width=42)
+        title_entry.insert(0, AUTO_TASK_TITLE)
+        title_entry.pack(side="left", padx=4, expand=True, fill="x")
+
+        def do_add_task():
+            name = client_var.get()
+            client = next((c for c in data["clients"]
+                           if c.get("name") == name), None)
+            if not client:
+                messagebox.showinfo("No client", "Add a client first.")
+                return
+            add_task(data, client["id"], sel_iso, title_entry.get())
+            save_data(data)
+            set_status(f"Task added for {name} on {sel_iso}.")
+            show_view("planner")
+
+        big_button(add_row, "+ Add Task", do_add_task, bg=TEAL).pack(
+            side="left", padx=(8, 0))
+
+        # task list grouped by client + daily counts
+        day_tasks = tasks_for_day(data, sel_iso)
+        for client in data["clients"]:
+            status = client_status(data, client["id"], sel_iso) \
+                if sel == today else None
+            c = tk.Frame(body, bg=WHITE,
+                         highlightbackground=(RED if status == "red"
+                                              else GREEN if status == "green"
+                                              else BORDER),
+                         highlightthickness=2 if status else 1)
+            c.pack(fill="x", padx=28, pady=5)
+            top = tk.Frame(c, bg=WHITE)
+            top.pack(fill="x", padx=16, pady=(12, 2))
+            label(top, client.get("name", ""), font=(FONT, 13, "bold")).pack(side="left")
+            if status:
+                status_badge(top, status).pack(side="right")
+            ctasks = [t for t in day_tasks if t.get("client_id") == client["id"]]
+            if not ctasks:
+                label(c, "No tasks for this day.", font=F_SMALL, fg=MUTED).pack(
+                    anchor="w", padx=16, pady=(2, 6))
+            for t in ctasks:
+                row = tk.Frame(c, bg=WHITE)
+                row.pack(fill="x", padx=16, pady=2)
+                var = tk.BooleanVar(value=bool(t.get("done")))
+
+                def toggle(task=t, v=var):
+                    set_task_done(data, task["id"], v.get())
+                    # ticking an upload task also records 1 post if none yet
+                    if v.get() and "upload" in task.get("title", "").lower():
+                        w = get_day_work(data, sel_iso, task["client_id"])
+                        if w["posts"] == 0 and w["reels"] == 0:
+                            set_day_work(data, sel_iso, task["client_id"], 1,
+                                         w["reels"], w["ad_run"],
+                                         w["report_sent"], w["notes"])
+                    save_data(data)
+                    show_view("planner")
+
+                tk.Checkbutton(row, variable=var, command=toggle, bg=WHITE,
+                               activebackground=WHITE, cursor="hand2",
+                               selectcolor=GREEN_BG).pack(side="left")
+                label(row, t.get("title", "") + ("  (auto)" if t.get("auto") else ""),
+                      font=(FONT, 11, "overstrike" if t.get("done") else "normal"),
+                      fg=MUTED if t.get("done") else INK).pack(side="left", padx=4)
+                ghost_button(row, "Delete",
+                             lambda tid=t["id"]: (delete_task(data, tid),
+                                                  save_data(data),
+                                                  show_view("planner")),
+                             fg=RED).pack(side="right")
+            # daily counts editor
+            w = get_day_work(data, sel_iso, client["id"])
+            counts = tk.Frame(c, bg="#f8fafc", highlightbackground=BORDER,
+                              highlightthickness=1)
+            counts.pack(fill="x", padx=16, pady=(8, 14))
+            inner = tk.Frame(counts, bg="#f8fafc")
+            inner.pack(fill="x", padx=12, pady=10)
+            posts_var = tk.IntVar(value=w["posts"])
+            reels_var = tk.IntVar(value=w["reels"])
+            ad_var = tk.BooleanVar(value=bool(w["ad_run"]))
+            rep_var = tk.BooleanVar(value=bool(w["report_sent"]))
+
+            def stepper(parent, text, var):
+                label(parent, text, font=F_SMALL_B, bg="#f8fafc").pack(side="left")
+                ghost_button(parent, "−",
+                             lambda: var.set(max(0, var.get() - 1))).pack(
+                                 side="left", padx=3)
+                tk.Label(parent, textvariable=var, font=(FONT, 13, "bold"),
+                         bg="#f8fafc", fg=INK, width=3).pack(side="left")
+                ghost_button(parent, "+",
+                             lambda: var.set(var.get() + 1)).pack(side="left", padx=3)
+
+            stepper(inner, "Posts", posts_var)
+            tk.Frame(inner, bg="#f8fafc", width=18).pack(side="left")
+            stepper(inner, "Reels", reels_var)
+            tk.Checkbutton(inner, text="Ad running", variable=ad_var,
+                           bg="#f8fafc", font=F_BODY, cursor="hand2",
+                           selectcolor=GREEN_BG).pack(side="left", padx=14)
+            tk.Checkbutton(inner, text="Report sent", variable=rep_var,
+                           bg="#f8fafc", font=F_BODY, cursor="hand2",
+                           selectcolor=GREEN_BG).pack(side="left")
+
+            def save_counts(client=client, pv=posts_var, rv=reels_var,
+                            av=ad_var, rpv=rep_var):
+                old = get_day_work(data, sel_iso, client["id"])
+                set_day_work(data, sel_iso, client["id"], pv.get(), rv.get(),
+                             av.get(), rpv.get(), old["notes"])
+                save_data(data)
+                set_status(f"Saved {client.get('name','')} work for {sel_iso}.")
+                show_view("planner")
+
+            big_button(inner, "Save", save_counts, bg=INK).pack(side="right")
+        tk.Frame(body, bg=BG, height=16).pack()
+
+    def shift_month(delta):
+        m = state["planner_month"] + delta
+        y = state["planner_year"] + (m - 1) // 12
+        state["planner_month"] = (m - 1) % 12 + 1
+        state["planner_year"] = y
+        show_view("planner")
+
+    # ---------- Clients ----------
+    def view_clients():
+        page_title("Clients", "Add and edit client profiles. Fill Facebook, "
+                              "Instagram and TikTok links to reach 100%.")
+        body = scrollable(content)
+        form_vars = {}
+        selected = {"id": state["selected_client_id"]}
+
+        # client cards list
+        grid = tk.Frame(body, bg=BG)
+        grid.pack(fill="x", padx=22, pady=8)
+        for i, client in enumerate(data["clients"]):
+            status = client_status(data, client["id"], today_iso)
+            is_sel = client["id"] == selected["id"]
+            c = tk.Frame(grid, bg=WHITE,
+                         highlightbackground=ACCENT if is_sel else BORDER,
+                         highlightthickness=2 if is_sel else 1)
+            c.grid(row=i // 2, column=i % 2, sticky="nsew", padx=6, pady=6)
+            grid.columnconfigure(i % 2, weight=1)
+            top = tk.Frame(c, bg=WHITE)
+            top.pack(fill="x", padx=16, pady=(12, 2))
+            label(top, client.get("name", ""), font=(FONT, 14, "bold")).pack(side="left")
+            status_badge(top, status).pack(side="right")
+            label(c, (client.get("package", "") or "Social Media")
+                  + (f"  •  Rs {client['monthly_fee']}/month"
+                     if client.get("monthly_fee") else ""),
+                  font=F_SMALL, fg=MUTED).pack(anchor="w", padx=16)
+            platform_badges(c, client).pack(anchor="w", padx=14, pady=8)
+            completeness_bar(c, client).pack(anchor="w", padx=16, pady=(0, 12))
+            c.bind("<Button-1>", lambda e, cid=client["id"]: select_client(cid))
+            for child in c.winfo_children():
+                child.bind("<Button-1>",
+                           lambda e, cid=client["id"]: select_client(cid))
+
+        def select_client(cid):
+            state["selected_client_id"] = cid
+            show_view("clients")
+
+        # form
+        form = card(body)
+        form.pack(fill="x", padx=28, pady=(10, 20))
+        label(form, "Client Details", font=F_H).pack(anchor="w", padx=18, pady=(14, 8))
+        current = get_client(data, selected["id"]) if selected["id"] else None
+        fields_frame = tk.Frame(form, bg=WHITE)
+        fields_frame.pack(fill="x", padx=18)
+        for idx, (key, text) in enumerate(CLIENT_FIELDS):
+            r, col = idx // 2, idx % 2
+            cell = tk.Frame(fields_frame, bg=WHITE)
+            cell.grid(row=r, column=col, sticky="ew", padx=8, pady=5)
+            fields_frame.columnconfigure(col, weight=1)
+            label(cell, text, font=F_SMALL_B, fg=MUTED).pack(anchor="w")
+            row = tk.Frame(cell, bg=WHITE)
+            row.pack(fill="x")
+            e = entry(row)
+            e.pack(side="left", expand=True, fill="x")
+            if current:
+                e.insert(0, str(current.get(key, "")))
+            form_vars[key] = e
+            if key == "start_date":
+                ghost_button(row, "📅", lambda ee=e: open_calendar(ee)).pack(
+                    side="left", padx=(6, 0))
+
+        btns = tk.Frame(form, bg=WHITE)
+        btns.pack(fill="x", padx=18, pady=(12, 16))
+
+        def collect():
+            return {k: v.get() for k, v in form_vars.items()}
+
+        def do_save():
+            fields = collect()
+            if not fields["name"].strip():
+                messagebox.showinfo("Client name", "Please write the client name.")
+                return
+            if selected["id"] and get_client(data, selected["id"]):
+                update_client(data, selected["id"], fields)
+                set_status(f"Client saved: {fields['name']}")
+            else:
+                client = add_client(data, fields)
+                state["selected_client_id"] = client["id"]
+                set_status(f"New client added: {fields['name']}")
+            ensure_auto_tasks(data, today_iso)
+            save_data(data)
+            show_view("clients")
+
+        def do_new():
+            state["selected_client_id"] = None
+            show_view("clients")
+
+        def do_delete():
+            if not selected["id"]:
+                return
+            client = get_client(data, selected["id"])
+            if client and messagebox.askyesno(
+                    "Delete client",
+                    f"Delete {client.get('name','')} and all its work data?"):
+                delete_client(data, selected["id"])
+                state["selected_client_id"] = (
+                    data["clients"][0]["id"] if data["clients"] else None)
+                save_data(data)
+                show_view("clients")
+
+        big_button(btns, "Save Client", do_save, bg=TEAL).pack(side="left")
+        ghost_button(btns, "+ New Client", do_new).pack(side="left", padx=10)
+        ghost_button(btns, "Delete Client", do_delete, fg=RED).pack(side="left")
+        label(btns, "Click a client card above to edit it.",
+              font=F_SMALL, fg=MUTED).pack(side="left", padx=14)
+
+    # ---------- Reports ----------
+    def view_reports():
+        page_title("Reports", "Weekly and monthly work report for any client. "
+                              "Copy and send it on WhatsApp.")
+        body = scrollable(content)
+        controls = card(body)
+        controls.pack(fill="x", padx=28, pady=10)
+        row = tk.Frame(controls, bg=WHITE)
+        row.pack(fill="x", padx=16, pady=14)
+        label(row, "Client:", font=F_SMALL_B).pack(side="left")
+        names = [c.get("name", "") for c in data["clients"]] or ["—"]
+        client_var = tk.StringVar(value=names[0])
+        ttk.Combobox(row, textvariable=client_var, values=names,
+                     state="readonly", width=22, font=F_BODY).pack(
+                         side="left", padx=8)
+        kind_var = tk.StringVar(value="weekly")
+        for val, text in (("weekly", "Weekly"), ("monthly", "Monthly")):
+            tk.Radiobutton(row, text=text, variable=kind_var, value=val,
+                           bg=WHITE, font=F_BODY, cursor="hand2",
+                           selectcolor=GREEN_BG).pack(side="left", padx=6)
+        label(row, "Date:", font=F_SMALL_B).pack(side="left", padx=(16, 0))
+        date_entry = entry(row, width=13)
+        date_entry.insert(0, today_iso)
+        date_entry.pack(side="left", padx=6)
+        ghost_button(row, "📅", lambda: open_calendar(date_entry)).pack(side="left")
+
+        result = card(body)
+        result.pack(fill="x", padx=28, pady=(0, 10))
+        summary_box = tk.Text(body, height=13, font=(FONT, 11), bg=WHITE, fg=INK,
+                              relief="flat", highlightbackground=BORDER,
+                              highlightthickness=1, padx=14, pady=12)
+        summary_box.pack(fill="x", padx=28, pady=(0, 10))
+
+        def generate():
+            client = next((c for c in data["clients"]
+                           if c.get("name") == client_var.get()), None)
+            if not client:
+                messagebox.showinfo("No client", "Add a client first.")
+                return
+            try:
+                anchor = date.fromisoformat(date_entry.get().strip())
+            except ValueError:
+                anchor = today
+            report = build_report(data, client["id"], kind_var.get(), anchor)
+            for w in result.winfo_children():
+                w.destroy()
+            t = report["totals"]
+            label(result, f"{client.get('name','')} — "
+                          f"{report['start'].strftime('%d %b %Y')} to "
+                          f"{report['end'].strftime('%d %b %Y')}",
+                  font=F_H).pack(anchor="w", padx=16, pady=(12, 6))
+            stats = tk.Frame(result, bg=WHITE)
+            stats.pack(fill="x", padx=16, pady=(0, 12))
+            for i, (title, value, colour) in enumerate([
+                    ("Posts", t["posts"], BLUE), ("Reels", t["reels"], TEAL),
+                    ("Ad Days", t["ad_days"], ACCENT_DARK),
+                    ("Work Days", t["work_days"], GREEN)]):
+                cell = tk.Frame(stats, bg="#f8fafc", highlightbackground=BORDER,
+                                highlightthickness=1)
+                cell.grid(row=0, column=i, sticky="nsew", padx=5)
+                stats.columnconfigure(i, weight=1)
+                label(cell, str(value), font=F_BIG_NUM, fg=colour,
+                      bg="#f8fafc").pack(pady=(8, 0))
+                label(cell, title, font=F_SMALL_B, fg=MUTED,
+                      bg="#f8fafc").pack(pady=(0, 10))
+            summary_box.delete("1.0", "end")
+            summary_box.insert("1.0", summary_text(client.get("name", ""),
+                                                   kind_var.get(), report))
+
+        big_button(row, "Generate Report", generate, bg=INK).pack(
+            side="right")
+
+        actions = tk.Frame(body, bg=BG)
+        actions.pack(fill="x", padx=28, pady=(0, 20))
+
+        def do_copy():
+            text = summary_box.get("1.0", "end").strip()
+            if text:
+                root.clipboard_clear()
+                root.clipboard_append(text)
+                set_status("Report summary copied. Paste it in WhatsApp.")
+
+        def do_export():
+            paths = export_csv(data)
+            set_status("CSV exported: " + ", ".join(
+                os.path.basename(p) for p in paths)
+                + " (exports folder) — upload to your Google Sheet.")
+
+        big_button(actions, "Copy Summary", do_copy, bg=TEAL).pack(side="left")
+        ghost_button(actions, "Export CSV for Google Sheet",
+                     do_export).pack(side="left", padx=10)
+        ghost_button(actions, "Open Google Sheet",
+                     lambda: webbrowser.open(config.GOOGLE_SHEET_URL)).pack(
+                         side="left")
+        generate()
+
+    # ---------- view switching ----------
+    VIEWS = {"dashboard": view_dashboard, "planner": view_planner,
+             "clients": view_clients, "reports": view_reports}
+
+    def show_view(key):
+        state["view"] = key
+        for k, b in nav_buttons.items():
+            if k == key:
+                b.configure(bg=NAV_ACTIVE_BG, fg=NAV_ACTIVE_FG)
+            else:
+                b.configure(bg=SIDEBAR_BG, fg=INK)
+        clear_content()
+        VIEWS[key]()
+
+    # ---------- auto-update ----------
+    def show_update_banner(release):
+        state["update_release"] = release
+        tag = release.get("tag_name", "")
+        banner_label.configure(
+            text=f"⬆  New version {tag} is available!  "
+                 f"(You are on v{config.VERSION})")
+        banner_btn.configure(text=f"Update to {tag}")
+        banner.pack(fill="x", before=content)
+
+    def check_updates(manual=False):
         def worker():
             release = fetch_latest_release()
-            root.after(0, lambda: on_release_checked(release, manual))
-
+            def done():
+                if release and is_newer(release.get("tag_name", ""),
+                                        config.VERSION):
+                    show_update_banner(release)
+                    if manual:
+                        set_status("New version available — use the Update "
+                                   "button at the top.")
+                elif manual:
+                    if release:
+                        messagebox.showinfo(
+                            "Up to date",
+                            f"You are on the latest version (v{config.VERSION}).")
+                    else:
+                        messagebox.showerror(
+                            "Update check failed",
+                            "Could not reach GitHub. Check your internet "
+                            "and try again.")
+            root.after(0, done)
         threading.Thread(target=worker, daemon=True).start()
 
-    def on_release_checked(release, manual):
-        if not release or not release.get("tag_name"):
-            if manual:
-                status.set("Update check nahi ho saka.")
-                messagebox.showinfo(
-                    config.APP_NAME,
-                    "Update check nahi ho saka. Internet check kar ke dobara try karo.")
-            return
-        tag = str(release["tag_name"])
-        if not is_newer(tag, config.VERSION):
-            if manual:
-                status.set("Tum pehle se latest version par ho.")
-                messagebox.showinfo(
-                    config.APP_NAME,
-                    f"You are on the latest version (v{config.VERSION}).\n"
-                    "Tum pehle se latest version par ho.")
-            return
-        new_version = tag.lstrip("vV")
-        pending_update["release"] = release
-        pending_update["version"] = new_version
-        banner_text.configure(
-            text=f"⬆  Naya version v{new_version} available hai! "
-                 f"(tum abhi v{config.VERSION} par ho)")
-        banner_btn.configure(text=f"Update Karo  v{new_version}",
-                             command=start_update_download)
-        banner.grid(row=0, column=0, sticky="we")
-        status.set(f"Naya version v{new_version} available hai - upar Update Karo dabao.")
-
     def start_update_download():
-        release = pending_update["release"]
-        new_version = pending_update["version"]
-        if release is None:
+        release = state.get("update_release")
+        if not release:
+            check_updates(manual=True)
             return
         asset = pick_asset(release)
-        if asset is None:
-            webbrowser.open(release.get("html_url") or
-                            f"https://github.com/{config.GITHUB_REPO}/releases")
+        tag = release.get("tag_name", "")
+        if not asset:
+            webbrowser.open(release.get(
+                "html_url", f"https://github.com/{config.GITHUB_REPO}/releases"))
             return
-        banner_btn.configure(state="disabled", text="Download ho raha hai...")
-        status.set(f"Update v{new_version} download ho raha hai...")
+        banner_btn.configure(state="disabled", text="Downloading...")
+        set_status(f"Downloading {tag}...")
 
-        def download_worker():
+        def worker():
             try:
-                saved = download_asset(asset, version=new_version)
+                path = download_asset(asset, version=tag)
                 error = None
-            except (urllib.error.URLError, OSError, KeyError) as exc:
-                saved, error = None, exc
-            root.after(0, lambda: on_download_done(saved, error, new_version, asset))
+            except Exception as exc:  # show real reason + browser fallback
+                path, error = None, exc
 
-        threading.Thread(target=download_worker, daemon=True).start()
+            def done():
+                banner_btn.configure(state="normal", text=f"Update to {tag}")
+                if path:
+                    set_status(f"Downloaded: {os.path.basename(path)}")
+                    messagebox.showinfo(
+                        "Update downloaded",
+                        f"New version saved as:\n{path}\n\n"
+                        "Close this app and run the new file. "
+                        "Keep client_data.json next to the new app so "
+                        "your data stays safe.")
+                else:
+                    set_status("Update download failed.")
+                    if messagebox.askyesno(
+                            "Download failed",
+                            f"Update could not be downloaded.\nReason: {error}\n\n"
+                            "Download in browser instead?"):
+                        webbrowser.open(asset["browser_download_url"])
+            root.after(0, done)
+        threading.Thread(target=worker, daemon=True).start()
 
-    def on_download_done(saved, error, new_version, asset=None):
-        banner_btn.configure(state="normal", text=f"Update Karo  v{new_version}")
-        if error is not None or not saved:
-            status.set("Update download nahi ho saka.")
-            reason = f"{type(error).__name__}: {error}" if error else "unknown error"
-            open_browser = messagebox.askyesno(
-                config.APP_NAME,
-                "Update download nahi ho saka.\n\n"
-                f"Wajah: {reason}\n\n"
-                "Browser mein download karo? Yes dabao to download page "
-                "browser mein khul jayega, wahan se nayi file download kar lo.")
-            if open_browser:
-                url = (asset or {}).get("browser_download_url") or \
-                    f"https://github.com/{config.GITHUB_REPO}/releases/latest"
-                webbrowser.open(url)
-            return
-        status.set(f"Update v{new_version} download ho gaya.")
-        messagebox.showinfo(
-            config.APP_NAME,
-            f"Update download ho gaya hai:\n{saved}\n\n"
-            "Ab ye app band karo aur nayi file chala lo.\n"
-            "Apni client_data.json file nayi app ke sath wali jagah par "
-            "rakhna, taake tumhara data mehfooz rahe.")
-
-    refresh_clients()
     show_view("dashboard")
-    # Startup par khamoshi se update check - naya version ho to gold banner aayega
-    root.after(1500, lambda: check_for_updates(manual=False))
-    root.mainloop()
+    root.after(1500, lambda: check_updates(manual=False))
+    return root
 
 
 def main():
-    build_gui()
+    root = build_gui()
+    root.mainloop()
 
 
 if __name__ == "__main__":
