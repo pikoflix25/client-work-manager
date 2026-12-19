@@ -1,5 +1,14 @@
 # Client Work Manager — Skills with Hamid
 
+## v1.1.0 mein naya kya hai
+
+- **Naya dashboard look:** left sidebar mein Skills with Hamid ka logo,
+  Dashboard / Clients / Aaj ka Kaam / Reports navigation.
+- **Dashboard home:** stat cards (Total Clients, Aaj Posts, Aaj Reels,
+  Ads Aaj, Is Week Posts+Reels), aaj ka pending kaam, Quick Actions.
+- **Update banner:** naya version aaye to app ke upar gold banner show hoga
+  "Naya version available hai" — **Update Karo** dabate hi download ho jayega.
+
 PC app clients ka kaam manage karne ke liye: client ki details, roz ki
 uploading/ad checklist, aur weekly/monthly reports. Data tumhare apne PC
 par save hota hai — koi free CRM company tumhare clients tak nahi pohonchti.
