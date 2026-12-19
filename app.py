@@ -1113,12 +1113,12 @@ def build_gui():
 
     try:
         logo_img = tk.PhotoImage(data=LOGO_B64).subsample(2, 2)  # 128x128
-        tk.Label(sidebar, image=logo_img, bg=SIDEBAR_BG).pack(pady=(18, 4))
+        tk.Label(sidebar, image=logo_img, bg=SIDEBAR_BG).pack(pady=(10, 2))
         root._logo_img = logo_img
     except tk.TclError:
         pass
     label(sidebar, config.APP_NAME, font=(FONT, 14, "bold"), bg=SIDEBAR_BG).pack()
-    label(sidebar, config.BRAND, font=F_SMALL, fg=MUTED, bg=SIDEBAR_BG).pack(pady=(0, 16))
+    label(sidebar, config.BRAND, font=F_SMALL, fg=MUTED, bg=SIDEBAR_BG).pack(pady=(0, 8))
 
     nav_buttons = {}
     NAV = [("dashboard", "▦  Dashboard"), ("planner", "✓  To-Do Planner"),
@@ -1140,7 +1140,7 @@ def build_gui():
             ("⇩  Import Backup File", lambda: do_import_backup()),
             ("▦  Open Data Folder", lambda: do_open_data_folder())]:
         ghost_button(sidebar, text, cmd, pady=5).pack(fill="x", padx=12, pady=2)
-    label(sidebar, "Data is saved safely in your\nAppData folder - updates\nnever delete it.",
+    label(sidebar, "Data saved safely in AppData -\nupdates never delete it.",
           font=F_SMALL, fg=MUTED, bg=SIDEBAR_BG,
           justify="center").pack(pady=(6, 2))
     ghost_button(sidebar, "⟳  Check for Updates",
