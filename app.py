@@ -10,7 +10,9 @@ Simple, clean PC app for social media managers:
 - Weekly / monthly reports with copy-paste English summary.
 - CSV export for Google Sheets. Auto-update via GitHub Releases.
 
-Data is saved locally in client_data.json next to this file.
+Data is saved in a fixed per-user folder so updates never lose it:
+Windows %APPDATA%\\ClientWorkManager\\client_data.json (other systems:
+~/ClientWorkManager). Wherever the EXE file is, it reads the same data.
 No login, no third-party CRM - your client data stays on your PC.
 """
 
@@ -18,18 +20,76 @@ import calendar as calendar_mod
 import csv
 import json
 import os
+import shutil
 import sys
 import threading
 import urllib.error
 import urllib.request
 import webbrowser
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DATA_PATH = os.path.join(BASE_DIR, config.DATA_FILE)
+
+
+def exe_dir():
+    """Folder the app lives in (works for source mode and frozen EXE)."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return BASE_DIR
+
+
+def data_dir():
+    """Fixed per-user data folder - same for every EXE location/version.
+
+    CWM_DATA_DIR env var overrides (used by tests). On Windows this is
+    %APPDATA%\\ClientWorkManager; elsewhere ~/ClientWorkManager.
+    """
+    override = os.environ.get("CWM_DATA_DIR")
+    if override:
+        return override
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return os.path.join(appdata, "ClientWorkManager")
+    return os.path.join(os.path.expanduser("~"), "ClientWorkManager")
+
+
+DATA_DIR = data_dir()
+DATA_PATH = os.path.join(DATA_DIR, config.DATA_FILE)
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")
+MAX_BACKUPS = 10
+
+
+def ensure_data_file():
+    """Create the data folder; migrate old next-to-EXE data if needed.
+
+    Old versions kept client_data.json next to the EXE, so a new download
+    in another folder started empty. If the fixed folder has no data yet
+    but an old copy exists next to the EXE / in the working folder, copy
+    it in (the old file is left untouched). Returns migrated-from path
+    or None.
+    """
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if os.path.exists(DATA_PATH):
+        return None
+    seen = set()
+    for folder in (exe_dir(), os.getcwd(), BASE_DIR):
+        candidate = os.path.join(folder, config.DATA_FILE)
+        if candidate in seen or os.path.abspath(candidate) == os.path.abspath(DATA_PATH):
+            continue
+        seen.add(candidate)
+        if os.path.exists(candidate):
+            try:
+                shutil.copy2(candidate, DATA_PATH)
+                return candidate
+            except OSError:
+                continue
+    return None
+
+
+MIGRATED_FROM = ensure_data_file()
 
 CLIENT_FIELDS = [
     ("name", "Client Name"),
@@ -88,31 +148,101 @@ def default_data():
     }
 
 
+def normalize_data(data):
+    """Fill missing keys so old/partial data files always load."""
+    if not isinstance(data, dict):
+        raise ValueError("Data file is not a Client Work Manager backup.")
+    data.setdefault("clients", [])
+    data.setdefault("daily_work", {})
+    data.setdefault("tasks", [])
+    if "next_client_id" not in data:
+        ids = [c.get("id", 0) for c in data["clients"]]
+        data["next_client_id"] = (max(ids) + 1) if ids else 1
+    if "next_task_id" not in data:
+        ids = [t.get("id", 0) for t in data["tasks"]]
+        data["next_task_id"] = (max(ids) + 1) if ids else 1
+    return data
+
+
 def load_data(path=DATA_PATH):
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            data.setdefault("clients", [])
-            data.setdefault("daily_work", {})
-            data.setdefault("tasks", [])
-            if "next_client_id" not in data:
-                ids = [c.get("id", 0) for c in data["clients"]]
-                data["next_client_id"] = (max(ids) + 1) if ids else 1
-            if "next_task_id" not in data:
-                ids = [t.get("id", 0) for t in data["tasks"]]
-                data["next_task_id"] = (max(ids) + 1) if ids else 1
-            return data
-        except (json.JSONDecodeError, OSError):
+                return normalize_data(json.load(f))
+        except (json.JSONDecodeError, OSError, ValueError):
             pass
     return default_data()
 
 
+def list_backups():
+    """Backup files, newest first."""
+    if not os.path.isdir(BACKUP_DIR):
+        return []
+    names = [n for n in os.listdir(BACKUP_DIR)
+             if n.startswith("client_data_") and n.endswith(".json")]
+    return [os.path.join(BACKUP_DIR, n) for n in sorted(names, reverse=True)]
+
+
+def make_backup(data=None, when=None):
+    """Write a timestamped backup, keep only the newest MAX_BACKUPS."""
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stamp = (when or datetime.now()).strftime("%Y%m%d_%H%M%S")
+    dest = os.path.join(BACKUP_DIR, f"client_data_{stamp}.json")
+    if data is not None:
+        with open(dest, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    elif os.path.exists(DATA_PATH):
+        shutil.copy2(DATA_PATH, dest)
+    else:
+        return None
+    for old in list_backups()[MAX_BACKUPS:]:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    return dest
+
+
+def _daily_backup(data):
+    """One automatic backup per day, taken on the first save of the day."""
+    prefix = "client_data_" + datetime.now().strftime("%Y%m%d")
+    if not any(os.path.basename(p).startswith(prefix) for p in list_backups()):
+        try:
+            make_backup(data)
+        except OSError:
+            pass
+
+
 def save_data(data, path=DATA_PATH):
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
     os.replace(tmp, path)
+    if os.path.abspath(path) == os.path.abspath(DATA_PATH):
+        _daily_backup(data)
+
+
+def export_backup_file(data, dest):
+    """Write all data to one JSON file (move between PCs via Drive etc.)."""
+    with open(dest, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    return dest
+
+
+def import_backup_file(src):
+    """Read a backup JSON file and return normalized data (raises on bad file)."""
+    with open(src, "r", encoding="utf-8") as f:
+        return normalize_data(json.load(f))
+
+
+def restore_backup(src):
+    """Replace current data with a backup file; backs up current first."""
+    new_data = import_backup_file(src)  # validate before touching anything
+    make_backup()
+    save_data(new_data)
+    return new_data
 
 
 def add_client(data, fields):
@@ -330,7 +460,7 @@ def summary_text(client_name, kind, report):
 
 def export_csv(data, export_dir=None):
     """Write clients.csv and daily_work.csv. Returns list of file paths."""
-    export_dir = export_dir or os.path.join(BASE_DIR, config.EXPORT_DIR)
+    export_dir = export_dir or os.path.join(DATA_DIR, config.EXPORT_DIR)
     os.makedirs(export_dir, exist_ok=True)
 
     clients_path = os.path.join(export_dir, "clients.csv")
@@ -770,7 +900,7 @@ F_BIG_NUM = (FONT, 22, "bold")
 
 def build_gui():
     import tkinter as tk
-    from tkinter import messagebox, ttk
+    from tkinter import filedialog, messagebox, ttk
 
     data = load_data()
     today = date.today()
@@ -801,18 +931,69 @@ def build_gui():
     def label(parent, text, font=F_BODY, fg=INK, bg=WHITE, **kw):
         return tk.Label(parent, text=text, font=font, fg=fg, bg=bg, **kw)
 
+    def _shade(hex_colour, factor):
+        """Lighten (factor>1) or darken a #rrggbb colour for hover states."""
+        h = hex_colour.lstrip("#")
+        rgb = [min(255, max(0, int(int(h[i:i + 2], 16) * factor)))
+               for i in (0, 2, 4)]
+        return "#%02x%02x%02x" % tuple(rgb)
+
+    def _hover(btn, normal_bg, hover_bg):
+        btn.bind("<Enter>", lambda e: btn.configure(bg=hover_bg))
+        btn.bind("<Leave>", lambda e: btn.configure(bg=normal_bg))
+
     def big_button(parent, text, command, bg=INK, fg=WHITE, font=(FONT, 11, "bold")):
+        hover = _shade(bg, 1.18)
         b = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
-                      font=font, relief="flat", padx=16, pady=9,
-                      activebackground=ACCENT, activeforeground=WHITE,
+                      font=font, relief="flat", padx=20, pady=11,
+                      activebackground=hover, activeforeground=fg,
                       cursor="hand2", bd=0)
+        _hover(b, bg, hover)
         return b
 
-    def ghost_button(parent, text, command, fg=INK):
-        return tk.Button(parent, text=text, command=command, bg=WHITE, fg=fg,
-                         font=(FONT, 10, "bold"), relief="flat", padx=12, pady=7,
-                         highlightbackground=BORDER, highlightthickness=1,
-                         activebackground="#f1f5f9", cursor="hand2", bd=0)
+    def ghost_button(parent, text, command, fg=INK, pady=8):
+        b = tk.Button(parent, text=text, command=command, bg=WHITE, fg=fg,
+                      font=(FONT, 10, "bold"), relief="flat", padx=14, pady=pady,
+                      highlightbackground=BORDER, highlightthickness=1,
+                      activebackground="#eef2ff", cursor="hand2", bd=0)
+        _hover(b, WHITE, "#eef2ff")
+        return b
+
+    def check_square(parent, var, command=None, bg=WHITE, size=28):
+        """Big creative checkbox: rounded square, green fill + white tick."""
+        c = tk.Canvas(parent, width=size, height=size, bg=bg,
+                      highlightthickness=0, cursor="hand2")
+
+        def draw():
+            c.delete("all")
+            done = bool(var.get())
+            fill = GREEN if done else WHITE
+            outline = GREEN if done else "#cbd5e1"
+            r, pad = 8, 2
+            # rounded rectangle via smooth polygon
+            pts = [pad + r, pad, size - pad - r, pad, size - pad, pad,
+                   size - pad, pad + r, size - pad, size - pad - r,
+                   size - pad, size - pad, size - pad - r, size - pad,
+                   pad + r, size - pad, pad, size - pad, pad, size - pad - r,
+                   pad, pad + r, pad, pad]
+            c.create_polygon(pts, smooth=True, fill=fill, outline=outline,
+                             width=2)
+            if done:
+                c.create_line(size * 0.28, size * 0.54, size * 0.44,
+                              size * 0.70, size * 0.74, size * 0.32,
+                              fill=WHITE, width=3, capstyle="round",
+                              joinstyle="round")
+
+        def click(_event=None):
+            var.set(not var.get())
+            draw()
+            if command:
+                command()
+
+        c.bind("<Button-1>", click)
+        var.trace_add("write", lambda *a: draw())
+        draw()
+        return c
 
     def entry(parent, width=30):
         return tk.Entry(parent, width=width, font=F_BODY, bg=FIELD_BG, fg=INK,
@@ -944,12 +1125,24 @@ def build_gui():
            ("clients", "◉  Clients"), ("reports", "▤  Reports")]
     for key, text in NAV:
         b = tk.Button(sidebar, text=text, font=(FONT, 12, "bold"), relief="flat",
-                      bd=0, cursor="hand2", anchor="w", padx=22, pady=12,
+                      bd=0, cursor="hand2", anchor="w", padx=22, pady=10,
                       command=lambda k=key: show_view(k))
         b.pack(fill="x", padx=12, pady=3)
         nav_buttons[key] = b
 
     tk.Frame(sidebar, bg=SIDEBAR_BG).pack(expand=True, fill="both")
+    label(sidebar, "YOUR DATA", font=F_SMALL_B, fg=MUTED,
+          bg=SIDEBAR_BG).pack(anchor="w", padx=16, pady=(0, 2))
+    for text, cmd in [
+            ("⛁  Backup Data", lambda: do_backup()),
+            ("↩  Restore Backup", lambda: do_restore()),
+            ("⇪  Export Backup File", lambda: do_export_backup()),
+            ("⇩  Import Backup File", lambda: do_import_backup()),
+            ("▦  Open Data Folder", lambda: do_open_data_folder())]:
+        ghost_button(sidebar, text, cmd, pady=5).pack(fill="x", padx=12, pady=2)
+    label(sidebar, "Data is saved safely in your\nAppData folder - updates\nnever delete it.",
+          font=F_SMALL, fg=MUTED, bg=SIDEBAR_BG,
+          justify="center").pack(pady=(6, 2))
     ghost_button(sidebar, "⟳  Check for Updates",
                  lambda: check_updates(manual=True)).pack(fill="x", padx=12, pady=4)
     label(sidebar, f"v{config.VERSION}", font=F_SMALL, fg=MUTED,
@@ -1229,9 +1422,7 @@ def build_gui():
                     save_data(data)
                     show_view("planner")
 
-                tk.Checkbutton(row, variable=var, command=toggle, bg=WHITE,
-                               activebackground=WHITE, cursor="hand2",
-                               selectcolor=GREEN_BG).pack(side="left")
+                check_square(row, var, command=toggle).pack(side="left")
                 label(row, t.get("title", "") + ("  (auto)" if t.get("auto") else ""),
                       font=(FONT, 11, "overstrike" if t.get("done") else "normal"),
                       fg=MUTED if t.get("done") else INK).pack(side="left", padx=4)
@@ -1265,12 +1456,12 @@ def build_gui():
             stepper(inner, "Posts", posts_var)
             tk.Frame(inner, bg="#f8fafc", width=18).pack(side="left")
             stepper(inner, "Reels", reels_var)
-            tk.Checkbutton(inner, text="Ad running", variable=ad_var,
-                           bg="#f8fafc", font=F_BODY, cursor="hand2",
-                           selectcolor=GREEN_BG).pack(side="left", padx=14)
-            tk.Checkbutton(inner, text="Report sent", variable=rep_var,
-                           bg="#f8fafc", font=F_BODY, cursor="hand2",
-                           selectcolor=GREEN_BG).pack(side="left")
+            check_square(inner, ad_var, bg="#f8fafc").pack(
+                side="left", padx=(14, 4))
+            label(inner, "Ad running", bg="#f8fafc").pack(side="left")
+            check_square(inner, rep_var, bg="#f8fafc").pack(
+                side="left", padx=(14, 4))
+            label(inner, "Report sent", bg="#f8fafc").pack(side="left")
 
             def save_counts(client=client, pv=posts_var, rv=reels_var,
                             av=ad_var, rpv=rep_var):
@@ -1508,6 +1699,89 @@ def build_gui():
         clear_content()
         VIEWS[key]()
 
+    # ---------- data safety (backup / restore / move) ----------
+    def _replace_data(new_data):
+        data.clear()
+        data.update(new_data)
+        ensure_auto_tasks(data, today_iso)
+        save_data(data)
+        state["selected_client_id"] = (data["clients"][0]["id"]
+                                       if data["clients"] else None)
+        show_view("dashboard")
+
+    def do_backup():
+        path = make_backup(data)
+        set_status(f"Backup saved: {os.path.basename(path)}")
+        messagebox.showinfo(
+            "Backup saved",
+            "Your data backup is saved in:\n" + BACKUP_DIR +
+            "\n\nThe app also makes one automatic backup every day "
+            "(last 10 are kept).")
+
+    def do_restore():
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        src = filedialog.askopenfilename(
+            title="Choose a backup to restore", initialdir=BACKUP_DIR,
+            filetypes=[("Backup JSON", "*.json"), ("All files", "*.*")])
+        if not src:
+            return
+        if not messagebox.askyesno(
+                "Restore backup?",
+                "Current data will be replaced by this backup.\n"
+                "(A safety backup of current data is made first.)"):
+            return
+        try:
+            _replace_data(restore_backup(src))
+            set_status("Backup restored.")
+        except Exception as exc:
+            messagebox.showerror("Restore failed", str(exc))
+
+    def do_export_backup():
+        dest = filedialog.asksaveasfilename(
+            title="Export backup file", defaultextension=".json",
+            initialfile="client_work_manager_backup.json",
+            filetypes=[("Backup JSON", "*.json")])
+        if not dest:
+            return
+        export_backup_file(data, dest)
+        set_status(f"Backup exported: {dest}")
+        messagebox.showinfo(
+            "Backup exported",
+            "One file with all your data:\n" + dest +
+            "\n\nKeep it in Google Drive or USB. On another PC, use "
+            "'Import Backup File' to load it.")
+
+    def do_import_backup():
+        src = filedialog.askopenfilename(
+            title="Choose backup file to import",
+            filetypes=[("Backup JSON", "*.json"), ("All files", "*.*")])
+        if not src:
+            return
+        if not messagebox.askyesno(
+                "Import backup?",
+                "Current data will be replaced by this file.\n"
+                "(A safety backup of current data is made first.)"):
+            return
+        try:
+            new_data = import_backup_file(src)
+            make_backup(data)
+            _replace_data(new_data)
+            set_status("Backup imported.")
+        except Exception as exc:
+            messagebox.showerror("Import failed", str(exc))
+
+    def do_open_data_folder():
+        os.makedirs(DATA_DIR, exist_ok=True)
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(DATA_DIR)  # noqa: S606 - user's own folder
+            elif sys.platform == "darwin":
+                os.system(f'open "{DATA_DIR}"')
+            else:
+                os.system(f'xdg-open "{DATA_DIR}"')
+        except OSError:
+            messagebox.showinfo("Data folder", DATA_DIR)
+
     # ---------- auto-update ----------
     def show_update_banner(release):
         state["update_release"] = release
@@ -1570,8 +1844,9 @@ def build_gui():
                         "Update downloaded",
                         f"New version saved as:\n{path}\n\n"
                         "Close this app and run the new file. "
-                        "Keep client_data.json next to the new app so "
-                        "your data stays safe.")
+                        "Your data is saved safely in your AppData "
+                        "folder, so the new version will show all "
+                        "your clients automatically.")
                 else:
                     set_status("Update download failed.")
                     if messagebox.askyesno(
@@ -1583,6 +1858,9 @@ def build_gui():
         threading.Thread(target=worker, daemon=True).start()
 
     show_view("dashboard")
+    if MIGRATED_FROM:
+        set_status("Your existing data was moved to the safe AppData "
+                   "folder - updates will never delete it now.")
     root.after(1500, lambda: check_updates(manual=False))
     return root
 
