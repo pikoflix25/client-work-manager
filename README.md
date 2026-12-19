@@ -1,5 +1,18 @@
 # Client Work Manager — Skills with Hamid
 
+## v1.2.0 mein naya kya hai
+
+- **Shining colors:** flat black khatam — deep navy background, chamaktay
+  gold/teal/violet/coral/green accent cards, premium dashboard look.
+- **Calendar date picker:** jahan date likhni hai wahan 📅 button hai —
+  calendar khulega, date par click karo, date khud bhar jayegi
+  (Client Start Date, Week ka Kaam, Reports).
+- **Week ka Kaam system:** upar poora hafta (Mon–Sun) din walay cards mein
+  show hota hai. Kisi din (maslan Tuesday) par click karo, us din ki
+  uploading tick karo ya dekho ke us din kya upload hua tha. Har din par
+  ✓ Ho gaya / ● Kuch baqi / ○ Baqi hai bhi nazar aata hai.
+  Pichla/Agla Week aur "Is Week" button bhi hai.
+
 ## v1.1.1 mein naya kya hai
 
 - **Update download fix:** update ab `ClientWorkManager_v<version>.exe` naam
@@ -31,11 +44,12 @@ par save hota hai — koi free CRM company tumhare clients tak nahi pohonchti.
 
 ## Roz ka istemal (2 minute)
 
-- **Aaj ka Kaam tab:** har client ke samne aaj ki posts aur reels ki ginti
+- **Week ka Kaam:** upar haftay ke din (Mon–Sun) cards mein hain. Din par click
+  karo, har client ke samne us din ki posts aur reels ki ginti
   likho, ad chala ho to "Ad Run" tick karo, client ko report bheji ho to
   "Report Sent" tick karo, phir **Save Aaj ka Kaam** dabao.
-- Purane din ka kaam dekhna ya theek karna ho to upar date badal kar
-  **Load Date** dabao.
+- Purane din ka kaam dekhna ya theek karna ho to us din ke card par click
+  karo, ya 📅 calendar se date select karo. Pichla/Agla Week se hafta badlo.
 - **Clients tab:** naya client add karo ya list se select kar ke us ki
   details (WhatsApp, Facebook/Instagram/TikTok/YouTube links, package,
   monthly fee) bhar kar Save karo. HS Zoox pehle se add hai.
