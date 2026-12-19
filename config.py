@@ -1,6 +1,6 @@
 # Client Work Manager - configuration
 APP_NAME = "Client Work Manager"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 VERSION = APP_VERSION
 GITHUB_REPO = "pikoflix25/client-work-manager"
 BRAND = "Skills with Hamid"
