@@ -5,6 +5,27 @@ on your own PC in a fixed safe folder
 (`%APPDATA%\ClientWorkManager\client_data.json` on Windows) — no login,
 no third-party CRM, so no company can reach out to your clients.
 
+## What's new in v2.2.0
+
+- **Platform-wise posting ticks** — in the To-Do Planner day panel, tick
+  exactly what you uploaded on each platform: Facebook, Instagram,
+  TikTok, YouTube and LinkedIn, each with **Reel / Image / Carousel**
+  checkboxes. Any tick today turns the client **GREEN**; no tick keeps
+  the **RED** uploading-pending alert. Reports now count reels, images
+  and carousels per platform, with a platform breakdown in the summary.
+- **LinkedIn** link field added to client profiles (bonus icon;
+  100% profile still = Facebook + Instagram + TikTok).
+- **Creative calendar** — modern month grid with soft colours, today
+  ring, selected day filled, status dots; date-picker popup redesigned
+  the same way.
+- **Proper platform icons** — brand-style drawn icons (Facebook,
+  Instagram camera, TikTok note, YouTube play, LinkedIn "in"), filled
+  in brand colour when the link is saved, soft grey when missing.
+- **Compact "Your Data" popup** — backup/restore/export/import moved
+  into one small sidebar button, so the sidebar stays clean.
+- **Crisp contact footer** — name and number in a clear footer card,
+  plus high-DPI sharp rendering on Windows.
+
 ## What's new in v2.1.0
 
 - **Data can never be lost on update** — data now lives in a fixed
