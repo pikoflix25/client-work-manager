@@ -98,6 +98,7 @@ CLIENT_FIELDS = [
     ("instagram", "Instagram Link"),
     ("tiktok", "TikTok Link"),
     ("youtube", "YouTube Link"),
+    ("linkedin", "LinkedIn Link"),
     ("package", "Package"),
     ("monthly_fee", "Monthly Fee (Rs)"),
     ("start_date", "Start Date"),
@@ -110,7 +111,11 @@ PLATFORMS = [
     ("instagram", "IG", "Instagram", "#e1306c", True),
     ("tiktok", "TT", "TikTok", "#111111", True),
     ("youtube", "YT", "YouTube", "#ff0000", False),
+    ("linkedin", "in", "LinkedIn", "#0a66c2", False),
 ]
+# Content types ticked per platform per day
+CONTENT_TYPES = [("reel", "Reel"), ("image", "Image"),
+                 ("carousel", "Carousel")]
 MAIN_PLATFORMS = [p[0] for p in PLATFORMS if p[4]]
 
 AUTO_TASK_TITLE = "Upload content on social media"
@@ -131,6 +136,7 @@ def default_data():
                 "instagram": "",
                 "tiktok": "",
                 "youtube": "",
+                "linkedin": "",
                 "package": "Social Media Management",
                 "monthly_fee": "",
                 "start_date": "",
@@ -155,6 +161,9 @@ def normalize_data(data):
     data.setdefault("clients", [])
     data.setdefault("daily_work", {})
     data.setdefault("tasks", [])
+    for c in data["clients"]:
+        for key, _label in CLIENT_FIELDS:
+            c.setdefault(key, "")
     if "next_client_id" not in data:
         ids = [c.get("id", 0) for c in data["clients"]]
         data["next_client_id"] = (max(ids) + 1) if ids else 1
@@ -278,14 +287,38 @@ def get_client(data, client_id):
     return None
 
 
+def empty_platform_ticks():
+    return {p[0]: {ct[0]: False for ct in CONTENT_TYPES} for p in PLATFORMS}
+
+
+def normalize_platform_ticks(raw):
+    """{"facebook": {"reel": true, ...}, ...} with every key present."""
+    ticks = empty_platform_ticks()
+    if isinstance(raw, dict):
+        for pkey in ticks:
+            sub = raw.get(pkey)
+            if isinstance(sub, dict):
+                for ckey in ticks[pkey]:
+                    ticks[pkey][ckey] = bool(sub.get(ckey))
+    return ticks
+
+
 def get_day_work(data, day_iso, client_id):
-    return data["daily_work"].get(day_iso, {}).get(
-        str(client_id),
-        {"posts": 0, "reels": 0, "ad_run": False, "report_sent": False, "notes": ""},
-    )
+    w = data["daily_work"].get(day_iso, {}).get(str(client_id), {})
+    return {
+        "posts": int(w.get("posts", 0) or 0),
+        "reels": int(w.get("reels", 0) or 0),
+        "ad_run": bool(w.get("ad_run")),
+        "report_sent": bool(w.get("report_sent")),
+        "notes": str(w.get("notes", "")),
+        "platforms": normalize_platform_ticks(w.get("platforms")),
+    }
 
 
-def set_day_work(data, day_iso, client_id, posts, reels, ad_run, report_sent, notes):
+def set_day_work(data, day_iso, client_id, posts, reels, ad_run, report_sent,
+                 notes, platforms=None):
+    if platforms is None:  # keep existing platform ticks
+        platforms = get_day_work(data, day_iso, client_id)["platforms"]
     day = data["daily_work"].setdefault(day_iso, {})
     day[str(client_id)] = {
         "posts": max(0, int(posts)),
@@ -293,6 +326,51 @@ def set_day_work(data, day_iso, client_id, posts, reels, ad_run, report_sent, no
         "ad_run": bool(ad_run),
         "report_sent": bool(report_sent),
         "notes": str(notes).strip(),
+        "platforms": normalize_platform_ticks(platforms),
+    }
+
+
+def set_platform_tick(data, day_iso, client_id, platform, content_type, value):
+    """Tick/untick one platform x content-type cell for a client-day."""
+    w = get_day_work(data, day_iso, client_id)
+    if platform in w["platforms"] and content_type in w["platforms"][platform]:
+        w["platforms"][platform][content_type] = bool(value)
+    set_day_work(data, day_iso, client_id, w["posts"], w["reels"],
+                 w["ad_run"], w["report_sent"], w["notes"],
+                 platforms=w["platforms"])
+    return w["platforms"]
+
+
+def day_counts(work):
+    """Upload counts for one client-day.
+
+    Platform ticks are the source of truth when any tick exists;
+    otherwise fall back to legacy posts/reels counts (old data).
+    Returns dict with reels/images/carousels/posts/uploads/by_platform.
+    """
+    ticks = normalize_platform_ticks(work.get("platforms"))
+    by_platform = {}
+    reels = images = carousels = 0
+    for pkey, _s, _f, _c, _m in PLATFORMS:
+        sub = ticks[pkey]
+        by_platform[pkey] = {
+            "reel": 1 if sub["reel"] else 0,
+            "image": 1 if sub["image"] else 0,
+            "carousel": 1 if sub["carousel"] else 0,
+        }
+        by_platform[pkey]["total"] = sum(by_platform[pkey].values())
+        reels += by_platform[pkey]["reel"]
+        images += by_platform[pkey]["image"]
+        carousels += by_platform[pkey]["carousel"]
+    if reels + images + carousels == 0:
+        # legacy counts from before platform ticks existed
+        reels = int(work.get("reels", 0) or 0)
+        images = int(work.get("posts", 0) or 0)
+    return {
+        "reels": reels, "images": images, "carousels": carousels,
+        "posts": images + carousels,
+        "uploads": reels + images + carousels,
+        "by_platform": by_platform,
     }
 
 
@@ -343,7 +421,7 @@ def tasks_for_day(data, day_iso, client_id=None):
 def uploading_done(data, client_id, day_iso):
     """True if uploading recorded (posts/reels > 0) or an upload task ticked."""
     w = get_day_work(data, day_iso, client_id)
-    if w["posts"] > 0 or w["reels"] > 0:
+    if day_counts(w)["uploads"] > 0:
         return True
     for t in tasks_for_day(data, day_iso, client_id):
         if t.get("done") and "upload" in t.get("title", "").lower():
@@ -387,8 +465,7 @@ def planner_month(data, year, month):
         done = sum(1 for t in tasks if t.get("done"))
         uploads = 0
         for c in data["clients"]:
-            w = get_day_work(data, iso, c["id"])
-            uploads += w["posts"] + w["reels"]
+            uploads += day_counts(get_day_work(data, iso, c["id"]))["uploads"]
         out.append({
             "date": d,
             "iso": iso,
@@ -421,20 +498,44 @@ def period_dates(kind, anchor):
 def build_report(data, client_id, kind, anchor):
     """Totals + per-day list for a client over a week or month."""
     start, end = period_dates(kind, anchor)
-    totals = {"posts": 0, "reels": 0, "ad_days": 0, "report_days": 0, "work_days": 0}
+    totals = {"posts": 0, "reels": 0, "images": 0, "carousels": 0,
+              "uploads": 0, "ad_days": 0, "report_days": 0, "work_days": 0,
+              "by_platform": {p[0]: {"reel": 0, "image": 0, "carousel": 0,
+                                     "total": 0} for p in PLATFORMS}}
     days = []
     d = start
     while d <= end:
         w = get_day_work(data, d.isoformat(), client_id)
-        worked = w["posts"] > 0 or w["reels"] > 0 or w["ad_run"]
-        totals["posts"] += w["posts"]
-        totals["reels"] += w["reels"]
+        dc = day_counts(w)
+        worked = dc["uploads"] > 0 or w["ad_run"]
+        totals["posts"] += dc["posts"]
+        totals["reels"] += dc["reels"]
+        totals["images"] += dc["images"]
+        totals["carousels"] += dc["carousels"]
+        totals["uploads"] += dc["uploads"]
+        for pkey, sub in dc["by_platform"].items():
+            for ckey in ("reel", "image", "carousel", "total"):
+                totals["by_platform"][pkey][ckey] += sub[ckey]
         totals["ad_days"] += 1 if w["ad_run"] else 0
         totals["report_days"] += 1 if w["report_sent"] else 0
         totals["work_days"] += 1 if worked else 0
         days.append({"date": d, "work": w, "worked": worked})
         d += timedelta(days=1)
     return {"start": start, "end": end, "totals": totals, "days": days}
+
+
+def _platform_summary_lines(totals):
+    lines = []
+    by_platform = totals.get("by_platform") or {}
+    for pkey, _s, full, _c, _m in PLATFORMS:
+        sub = by_platform.get(pkey) or {}
+        if sub.get("total"):
+            parts = [f"{sub[ck]} {label.lower()}{'s' if sub[ck] != 1 else ''}"
+                     for ck, label in CONTENT_TYPES if sub.get(ck)]
+            lines.append(f"- {full}: " + ", ".join(parts))
+    if lines:
+        lines = ["", "Platform breakdown:"] + lines + [""]
+    return lines
 
 
 def summary_text(client_name, kind, report):
@@ -444,11 +545,14 @@ def summary_text(client_name, kind, report):
         "Assalam o Alaikum,",
         "",
         f"Here is the work report for {client_name} for {period}:",
-        f"- Posts uploaded: {t['posts']}",
+        f"- Total uploads: {t.get('uploads', t['posts'] + t['reels'])}",
         f"- Reels uploaded: {t['reels']}",
+        f"- Image posts: {t.get('images', t['posts'])}",
+        f"- Carousel posts: {t.get('carousels', 0)}",
         f"- Ad running days: {t['ad_days']}",
         f"- Working days: {t['work_days']}",
         "",
+        *_platform_summary_lines(t),
         f"Period: {report['start'].strftime('%d %b %Y')} to {report['end'].strftime('%d %b %Y')}",
         "",
         "Thank you,",
@@ -475,14 +579,20 @@ def export_csv(data, export_dir=None):
     with open(work_path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         writer.writerow(["Date", "Client", "Post Upload", "Reel Upload",
-                         "Ad Check/Run", "Report Sent", "Notes"])
+                         "Ad Check/Run", "Report Sent", "Notes"]
+                        + [p[2] for p in PLATFORMS])
         for day_iso in sorted(data["daily_work"]):
             for cid, w in sorted(data["daily_work"][day_iso].items()):
+                ticks = normalize_platform_ticks(w.get("platforms"))
+                plat_cells = [
+                    ", ".join(label for ck, label in CONTENT_TYPES
+                              if ticks[p[0]][ck])
+                    for p in PLATFORMS]
                 writer.writerow([
                     day_iso, names.get(cid, cid), w.get("posts", 0),
                     w.get("reels", 0), "Yes" if w.get("ad_run") else "No",
                     "Yes" if w.get("report_sent") else "No", w.get("notes", ""),
-                ])
+                ] + plat_cells)
     return [clients_path, work_path]
 
 
@@ -908,6 +1018,11 @@ def build_gui():
     if ensure_auto_tasks(data, today_iso):
         save_data(data)
 
+    try:  # crisp text/icons on high-DPI Windows displays
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
     root = tk.Tk()
     root.title(f"{config.APP_NAME} v{config.VERSION} - {config.BRAND}")
     root.geometry("1280x820")
@@ -1001,17 +1116,83 @@ def build_gui():
                         highlightthickness=1, highlightcolor=ACCENT,
                         insertbackground=INK)
 
+    def _rounded_rect(c, x1, y1, x2, y2, r, **kw):
+        pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r,
+               x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r,
+               x1, y1 + r, x1, y1]
+        return c.create_polygon(pts, smooth=True, **kw)
+
+    def platform_icon(parent, key, filled, size=36, bg=WHITE):
+        """Creative brand-style platform icon drawn on a canvas.
+
+        Filled brand colour when the client has that link, soft grey
+        when missing.
+        """
+        colour = next(p[3] for p in PLATFORMS if p[0] == key)
+        c = tk.Canvas(parent, width=size, height=size, bg=bg,
+                      highlightthickness=0)
+        base = colour if filled else "#e8ecf3"
+        glyph = WHITE if filled else "#a3adbd"
+        pad, r = 2, size * 0.30
+        if key == "instagram" and filled:
+            # warm gradient feel: pink base + orange corner glow
+            _rounded_rect(c, pad, pad, size - pad, size - pad, r,
+                          fill="#e1306c", outline="")
+            c.create_oval(size * 0.45, -size * 0.35, size * 1.25,
+                          size * 0.45, fill="#f77737", outline="")
+            _rounded_rect(c, pad, pad, size - pad, size - pad, r,
+                          fill="", outline="")
+        else:
+            _rounded_rect(c, pad, pad, size - pad, size - pad, r,
+                          fill=base, outline="")
+        cx = cy = size / 2
+        if key == "facebook":
+            c.create_text(cx, cy + size * 0.06, text="f", fill=glyph,
+                          font=(FONT, int(size * 0.62), "bold"))
+        elif key == "instagram":
+            m = size * 0.24
+            _rounded_rect(c, m, m, size - m, size - m, size * 0.16,
+                          fill="", outline=glyph, width=2)
+            c.create_oval(cx - size * 0.13, cy - size * 0.13,
+                          cx + size * 0.13, cy + size * 0.13,
+                          outline=glyph, width=2)
+            d = size * 0.045
+            c.create_oval(size - m - d * 2.4, m + d * 0.8,
+                          size - m - d * 0.4, m + d * 2.8,
+                          fill=glyph, outline="")
+        elif key == "tiktok":
+            # music note with cyan/red offset shadows
+            for dx, col in ((-1.6, "#25f4ee" if filled else glyph),
+                            (1.6, "#fe2c55" if filled else glyph),
+                            (0, glyph)):
+                x = cx + dx
+                c.create_line(x + size * 0.10, size * 0.22,
+                              x + size * 0.10, size * 0.66,
+                              fill=col, width=max(2, int(size * 0.09)),
+                              capstyle="round")
+                c.create_arc(x - size * 0.02, size * 0.16,
+                             x + size * 0.30, size * 0.44,
+                             start=300, extent=140, style="arc",
+                             outline=col, width=max(2, int(size * 0.08)))
+                c.create_oval(x - size * 0.20, size * 0.58,
+                              x + size * 0.08, size * 0.82,
+                              fill=col, outline="")
+        elif key == "youtube":
+            c.create_polygon(cx - size * 0.12, cy - size * 0.17,
+                             cx - size * 0.12, cy + size * 0.17,
+                             cx + size * 0.20, cy, fill=glyph, outline="")
+        elif key == "linkedin":
+            c.create_text(cx, cy + 1, text="in", fill=glyph,
+                          font=(FONT, int(size * 0.42), "bold"))
+        return c
+
     def platform_badges(parent, client, bg=WHITE):
-        """Coloured circles F / IG / TT / YT; grey when link missing."""
+        """Creative platform icons; grey when that link is missing."""
         row = tk.Frame(parent, bg=bg)
-        for key, short, _full, colour, _main in PLATFORMS:
+        for key, _short, _full, _colour, _main in PLATFORMS:
             filled = bool(str(client.get(key, "")).strip())
-            c = tk.Canvas(row, width=30, height=30, bg=bg, highlightthickness=0)
-            c.create_oval(2, 2, 28, 28, fill=colour if filled else "#e5e7eb",
-                          outline="")
-            c.create_text(15, 15, text=short, fill=WHITE if filled else "#9ca3af",
-                          font=(FONT, 8, "bold"))
-            c.pack(side="left", padx=2)
+            platform_icon(row, key, filled, size=36, bg=bg).pack(
+                side="left", padx=3)
         return row
 
     def completeness_bar(parent, client, width=170):
@@ -1049,40 +1230,55 @@ def build_gui():
         win.transient(root)
         win.grab_set()
         view = {"year": cur.year, "month": cur.month}
+        CELL, CH = 46, 42
 
         def render():
             for w in win.winfo_children():
                 w.destroy()
             head = tk.Frame(win, bg=WHITE)
-            head.pack(fill="x", padx=10, pady=8)
-            ghost_button(head, "◀", lambda: shift(-1)).pack(side="left")
+            head.pack(fill="x", padx=14, pady=(14, 4))
+            ghost_button(head, "‹", lambda: shift(-1)).pack(side="left")
             label(head, f"{calendar_mod.month_name[view['month']]} {view['year']}",
-                  font=F_H).pack(side="left", expand=True)
-            ghost_button(head, "▶", lambda: shift(1)).pack(side="right")
-            grid = tk.Frame(win, bg=WHITE)
-            grid.pack(padx=10, pady=(0, 6))
+                  font=(FONT, 14, "bold")).pack(side="left", expand=True)
+            ghost_button(head, "›", lambda: shift(1)).pack(side="right")
+            grid = tk.Canvas(win, width=CELL * 7, height=CH * 7, bg=WHITE,
+                             highlightthickness=0)
+            grid.pack(padx=14, pady=6)
             for i, dn in enumerate(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]):
-                label(grid, dn, font=F_SMALL_B, fg=MUTED).grid(row=0, column=i, padx=2, pady=2)
-            first_wd, ndays = calendar_mod.monthrange(view["year"], view["month"])
-            r, col = 1, first_wd
+                grid.create_text(i * CELL + CELL / 2, 14, text=dn,
+                                 fill=MUTED, font=F_SMALL_B)
+            first_wd, ndays = calendar_mod.monthrange(view["year"],
+                                                      view["month"])
             for dnum in range(1, ndays + 1):
                 d = date(view["year"], view["month"], dnum)
-                is_today = d == date.today()
-                is_sel = d == cur
-                b = tk.Button(
-                    grid, text=str(dnum), width=4, font=F_BODY, relief="flat",
-                    bd=0, cursor="hand2",
-                    bg=ACCENT if is_sel else (TEAL if is_today else WHITE),
-                    fg=WHITE if (is_sel or is_today) else INK,
-                    activebackground="#fef3c7",
-                    command=lambda dd=d: pick(dd))
-                b.grid(row=r, column=col, padx=2, pady=2)
-                col += 1
-                if col > 6:
-                    col = 0
-                    r += 1
+                pos = first_wd + dnum - 1
+                x = (pos % 7) * CELL + CELL / 2
+                y = 30 + (pos // 7) * CH + CH / 2
+                is_today, is_sel = d == date.today(), d == cur
+                if is_sel:
+                    grid.create_oval(x - 17, y - 17, x + 17, y + 17,
+                                     fill=ACCENT, outline="")
+                elif is_today:
+                    grid.create_oval(x - 17, y - 17, x + 17, y + 17,
+                                     fill="", outline=TEAL, width=2)
+                txt = grid.create_text(
+                    x, y, text=str(dnum),
+                    fill=WHITE if is_sel else (TEAL if is_today else INK),
+                    font=(FONT, 12, "bold" if (is_sel or is_today)
+                          else "normal"))
+                for item in (txt,):
+                    grid.tag_bind(item, "<Button-1>",
+                                  lambda e, dd=d: pick(dd))
+                    grid.tag_bind(item, "<Enter>",
+                                  lambda e: grid.configure(cursor="hand2"))
+                # invisible larger hit area
+                hit = grid.create_rectangle(x - CELL / 2, y - CH / 2,
+                                            x + CELL / 2, y + CH / 2,
+                                            fill="", outline="")
+                grid.tag_bind(hit, "<Button-1>", lambda e, dd=d: pick(dd))
+                grid.tag_raise(txt)
             big_button(win, "Today", lambda: pick(date.today()),
-                       bg=TEAL).pack(pady=(2, 10))
+                       bg=TEAL).pack(pady=(2, 14))
 
         def shift(delta):
             m = view["month"] + delta
@@ -1102,7 +1298,7 @@ def build_gui():
         render()
         win.update_idletasks()
         x = root.winfo_rootx() + (root.winfo_width() - win.winfo_width()) // 2
-        y = root.winfo_rooty() + 120
+        y = root.winfo_rooty() + 110
         win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
 
     # ---------- layout: sidebar + content ----------
@@ -1131,24 +1327,50 @@ def build_gui():
         nav_buttons[key] = b
 
     tk.Frame(sidebar, bg=SIDEBAR_BG).pack(expand=True, fill="both")
-    label(sidebar, "YOUR DATA", font=F_SMALL_B, fg=MUTED,
-          bg=SIDEBAR_BG).pack(anchor="w", padx=16, pady=(0, 2))
-    for text, cmd in [
-            ("⛁  Backup Data", lambda: do_backup()),
-            ("↩  Restore Backup", lambda: do_restore()),
-            ("⇪  Export Backup File", lambda: do_export_backup()),
-            ("⇩  Import Backup File", lambda: do_import_backup()),
-            ("▦  Open Data Folder", lambda: do_open_data_folder())]:
-        ghost_button(sidebar, text, cmd, pady=5).pack(fill="x", padx=12, pady=2)
-    label(sidebar, "Data saved safely in AppData -\nupdates never delete it.",
-          font=F_SMALL, fg=MUTED, bg=SIDEBAR_BG,
-          justify="center").pack(pady=(6, 2))
+
+    def open_data_menu():
+        """Compact popup for backup/restore/export/import (minimized)."""
+        win = tk.Toplevel(root)
+        win.title("Your Data")
+        win.configure(bg=WHITE)
+        win.resizable(False, False)
+        win.transient(root)
+        win.grab_set()
+        label(win, "Your Data", font=F_H).pack(anchor="w", padx=18, pady=(16, 2))
+        label(win, "Saved safely in AppData — updates never delete it.\n"
+                   "One automatic backup is made every day.",
+              font=F_SMALL, fg=MUTED).pack(anchor="w", padx=18, pady=(0, 10))
+        options = [
+            ("⛁  Backup Data", do_backup),
+            ("↩  Restore Backup", do_restore),
+            ("⇪  Export Backup File", do_export_backup),
+            ("⇩  Import Backup File", do_import_backup),
+            ("▦  Open Data Folder", do_open_data_folder),
+        ]
+        for text, cmd in options:
+            ghost_button(win, text, lambda c=cmd: (win.destroy(), c()),
+                         pady=9).pack(fill="x", padx=18, pady=3)
+        ghost_button(win, "Close", win.destroy).pack(fill="x", padx=18,
+                                                     pady=(8, 16))
+        win.update_idletasks()
+        x = root.winfo_rootx() + 24
+        y = root.winfo_rooty() + root.winfo_height() - win.winfo_height() - 90
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+
+    ghost_button(sidebar, "⛁  Your Data  ›", open_data_menu).pack(
+        fill="x", padx=12, pady=4)
     ghost_button(sidebar, "⟳  Check for Updates",
                  lambda: check_updates(manual=True)).pack(fill="x", padx=12, pady=4)
-    label(sidebar, f"v{config.VERSION}", font=F_SMALL, fg=MUTED,
-          bg=SIDEBAR_BG).pack()
-    label(sidebar, f"{config.CONTACT_NAME}\n{config.CONTACT_PHONE}",
-          font=F_SMALL, fg=MUTED, bg=SIDEBAR_BG, justify="center").pack(pady=(2, 16))
+    # crisp contact footer card
+    foot = tk.Frame(sidebar, bg="#f8fafc", highlightbackground=BORDER,
+                    highlightthickness=1)
+    foot.pack(fill="x", padx=12, pady=(10, 14))
+    label(foot, config.CONTACT_NAME, font=(FONT, 12, "bold"),
+          bg="#f8fafc").pack(pady=(10, 0))
+    label(foot, config.CONTACT_PHONE, font=(FONT, 12, "bold"), fg=TEAL,
+          bg="#f8fafc").pack()
+    label(foot, f"{config.BRAND}  •  v{config.VERSION}", font=F_SMALL,
+          fg=MUTED, bg="#f8fafc").pack(pady=(2, 10))
 
     main = tk.Frame(root, bg=BG)
     main.pack(side="left", expand=True, fill="both")
@@ -1211,8 +1433,7 @@ def build_gui():
         body = scrollable(content)
 
         uploads_today = sum(
-            get_day_work(data, today_iso, c["id"])["posts"]
-            + get_day_work(data, today_iso, c["id"])["reels"]
+            day_counts(get_day_work(data, today_iso, c["id"]))["uploads"]
             for c in data["clients"])
         alerts = sum(1 for c in data["clients"]
                      if client_status(data, c["id"], today_iso) == "red")
@@ -1272,8 +1493,10 @@ def build_gui():
             ctasks = tasks_for_day(data, today_iso, client["id"])
             cdone = sum(1 for t in ctasks if t.get("done"))
             w = get_day_work(data, today_iso, client["id"])
+            dc = day_counts(w)
             label(c, f"Today: {cdone}/{len(ctasks)} tasks done  •  "
-                     f"{w['posts']} posts, {w['reels']} reels"
+                     f"{dc['uploads']} uploads ({dc['reels']} reels, "
+                     f"{dc['images']} images, {dc['carousels']} carousels)"
                      + ("  •  Ad running" if w["ad_run"] else ""),
                   font=F_SMALL, fg=MUTED).pack(anchor="w", padx=16, pady=(8, 4))
             ghost_button(c, "Open Today's Tasks →",
@@ -1309,39 +1532,67 @@ def build_gui():
         ghost_button(nav, "Next Month  ▶",
                      lambda: shift_month(1)).pack(side="right")
 
-        # calendar grid
+        # calendar grid (modern canvas month view)
         cal_card = card(body)
         cal_card.pack(fill="x", padx=28, pady=(0, 12))
-        grid = tk.Frame(cal_card, bg=WHITE)
-        grid.pack(fill="x", padx=12, pady=12)
-        for i, dn in enumerate(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]):
-            label(grid, dn, font=F_SMALL_B, fg=MUTED).grid(row=0, column=i, pady=(0, 6))
-            grid.columnconfigure(i, weight=1)
         month_days = planner_month(data, state["planner_year"],
                                    state["planner_month"])
         first_wd = month_days[0]["date"].weekday()
+        weeks = (first_wd + len(month_days) + 6) // 7
+        CW, CHH, HEAD = 132, 66, 30
+        cal = tk.Canvas(cal_card, width=CW * 7, height=HEAD + CHH * weeks,
+                        bg=WHITE, highlightthickness=0)
+        cal.pack(padx=10, pady=10)
+        for i, dn in enumerate(["Monday", "Tuesday", "Wednesday", "Thursday",
+                                "Friday", "Saturday", "Sunday"]):
+            cal.create_text(i * CW + CW / 2, 15, text=dn.upper(),
+                            fill=MUTED, font=(FONT, 8, "bold"))
         for idx, info in enumerate(month_days):
             pos = first_wd + idx
-            r, col = 1 + pos // 7, pos % 7
+            x = (pos % 7) * CW
+            y = HEAD + (pos // 7) * CHH
             d = info["date"]
-            is_today = d == today
-            is_sel = d == state["selected_day"]
+            is_today, is_sel = d == today, d == state["selected_day"]
+            weekend = d.weekday() >= 5
+            fill = INK if is_sel else ("#fff7e6" if is_today
+                                       else "#f8fafc" if weekend else WHITE)
+            cell = _rounded_rect(cal, x + 4, y + 4, x + CW - 4, y + CHH - 4,
+                                 12, fill=fill,
+                                 outline=ACCENT if is_today and not is_sel
+                                 else BORDER, width=2 if is_today else 1)
+            num = cal.create_text(
+                x + 18, y + 20, text=str(d.day), anchor="w",
+                fill=WHITE if is_sel else INK, font=(FONT, 14, "bold"))
+            if is_today:
+                cal.create_text(x + CW - 14, y + 20, text="TODAY", anchor="e",
+                                fill=WHITE if is_sel else ACCENT_DARK,
+                                font=(FONT, 7, "bold"))
+            # status dots + tiny label
             if info["tasks_total"] and info["tasks_done"] == info["tasks_total"]:
-                dot, dot_fg = "● all done", GREEN
+                dot_c, txt = GREEN, "all done"
             elif info["tasks_total"]:
-                dot, dot_fg = f"● {info['tasks_done']}/{info['tasks_total']} tasks", RED
+                dot_c = RED
+                txt = f"{info['tasks_done']}/{info['tasks_total']} tasks"
             elif info["uploads"]:
-                dot, dot_fg = f"● {info['uploads']} uploads", TEAL
+                dot_c, txt = TEAL, f"{info['uploads']} uploads"
             else:
-                dot, dot_fg = "○", "#cbd5e1"
-            cell = tk.Button(
-                grid, text=f"{d.day}\n{dot}", font=(FONT, 10, "bold"),
-                relief="flat", bd=0, cursor="hand2", height=2,
-                bg=INK if is_sel else ("#fef3c7" if is_today else WHITE),
-                fg=WHITE if is_sel else INK,
-                activebackground="#fef3c7",
-                command=lambda dd=d: open_planner_day(dd))
-            cell.grid(row=r, column=col, sticky="nsew", padx=3, pady=3)
+                dot_c, txt = "#d5dbe7", ""
+            cal.create_oval(x + 14, y + CHH - 22, x + 24, y + CHH - 12,
+                            fill=dot_c, outline="")
+            if txt:
+                cal.create_text(x + 30, y + CHH - 17, text=txt, anchor="w",
+                                fill="#cbd5e1" if is_sel else MUTED,
+                                font=(FONT, 8, "bold"))
+            if info["uploads"] and info["tasks_total"]:
+                cal.create_text(x + CW - 14, y + CHH - 17,
+                                text=f"⬆{info['uploads']}", anchor="e",
+                                fill=WHITE if is_sel else TEAL,
+                                font=(FONT, 8, "bold"))
+            for item in (cell, num):
+                cal.tag_bind(item, "<Button-1>",
+                             lambda e, dd=d: open_planner_day(dd))
+                cal.tag_bind(item, "<Enter>",
+                             lambda e: cal.configure(cursor="hand2"))
 
         # selected day panel
         sel = state["selected_day"]
@@ -1431,48 +1682,107 @@ def build_gui():
                                                   save_data(data),
                                                   show_view("planner")),
                              fg=RED).pack(side="right")
-            # daily counts editor
+            # platform-wise posting ticks: platforms x Reel/Image/Carousel
             w = get_day_work(data, sel_iso, client["id"])
-            counts = tk.Frame(c, bg="#f8fafc", highlightbackground=BORDER,
-                              highlightthickness=1)
-            counts.pack(fill="x", padx=16, pady=(8, 14))
-            inner = tk.Frame(counts, bg="#f8fafc")
-            inner.pack(fill="x", padx=12, pady=10)
-            posts_var = tk.IntVar(value=w["posts"])
-            reels_var = tk.IntVar(value=w["reels"])
+            panel = tk.Frame(c, bg="#f8fafc", highlightbackground=BORDER,
+                             highlightthickness=1)
+            panel.pack(fill="x", padx=16, pady=(8, 14))
+            label(panel, "Posting today — tick what you uploaded",
+                  font=F_SMALL_B, bg="#f8fafc").pack(
+                      anchor="w", padx=14, pady=(10, 4))
+            grid = tk.Frame(panel, bg="#f8fafc")
+            grid.pack(fill="x", padx=14)
+            label(grid, "Platform", font=F_SMALL_B, fg=MUTED,
+                  bg="#f8fafc").grid(row=0, column=0, sticky="w", pady=2)
+            for j, (_ck, clabel) in enumerate(CONTENT_TYPES):
+                label(grid, clabel, font=F_SMALL_B, fg=MUTED,
+                      bg="#f8fafc").grid(row=0, column=j + 1, padx=16, pady=2)
+            grid.columnconfigure(0, weight=1)
+            badge_ref = {"w": None}
+            for child in top.winfo_children():
+                if isinstance(child, tk.Label) and "Uploading" in str(
+                        child.cget("text")):
+                    badge_ref["w"] = child
+
+            def refresh_status(client=client, card_frame=c, badge=badge_ref):
+                if sel != today:
+                    return
+                st = client_status(data, client["id"], sel_iso)
+                card_frame.configure(
+                    highlightbackground=RED if st == "red" else GREEN)
+                if badge["w"] is not None:
+                    if st == "green":
+                        badge["w"].configure(text="  ✓ Uploading done  ",
+                                             bg=GREEN_BG, fg=GREEN)
+                    else:
+                        badge["w"].configure(text="  ! Uploading pending  ",
+                                             bg=RED_BG, fg=RED)
+
+            for i, (pkey, _short, full, _colour, _main) in enumerate(PLATFORMS):
+                has_link = bool(str(client.get(pkey, "")).strip())
+                prow = tk.Frame(grid, bg="#f8fafc")
+                prow.grid(row=i + 1, column=0, sticky="w", pady=3)
+                platform_icon(prow, pkey, has_link, size=34,
+                              bg="#f8fafc").pack(side="left")
+                label(prow, full, font=(FONT, 11, "bold"),
+                      fg=INK if has_link else "#9ca3af",
+                      bg="#f8fafc").pack(side="left", padx=8)
+                if not has_link:
+                    label(prow, "(no link)", font=F_SMALL, fg="#b6bfce",
+                          bg="#f8fafc").pack(side="left")
+                for j, (ckey, _clabel) in enumerate(CONTENT_TYPES):
+                    var = tk.BooleanVar(
+                        value=bool(w["platforms"][pkey][ckey]))
+
+                    def tick(v=var, pk=pkey, ck=ckey, client=client):
+                        set_platform_tick(data, sel_iso, client["id"],
+                                          pk, ck, v.get())
+                        save_data(data)
+                        refresh_status()
+                        dc = day_counts(get_day_work(
+                            data, sel_iso, client["id"]))
+                        set_status(
+                            f"{client.get('name','')} {sel_iso}: "
+                            f"{dc['uploads']} upload(s) ticked.")
+
+                    cellf = tk.Frame(grid, bg="#f8fafc")
+                    cellf.grid(row=i + 1, column=j + 1, padx=16, pady=3)
+                    check_square(cellf, var, command=tick,
+                                 bg="#f8fafc", size=30).pack()
+            # ad / report / notes row
+            extra = tk.Frame(panel, bg="#f8fafc")
+            extra.pack(fill="x", padx=14, pady=(8, 12))
             ad_var = tk.BooleanVar(value=bool(w["ad_run"]))
             rep_var = tk.BooleanVar(value=bool(w["report_sent"]))
+            notes_entry = entry(extra, width=34)
+            notes_entry.insert(0, w["notes"])
 
-            def stepper(parent, text, var):
-                label(parent, text, font=F_SMALL_B, bg="#f8fafc").pack(side="left")
-                ghost_button(parent, "−",
-                             lambda: var.set(max(0, var.get() - 1))).pack(
-                                 side="left", padx=3)
-                tk.Label(parent, textvariable=var, font=(FONT, 13, "bold"),
-                         bg="#f8fafc", fg=INK, width=3).pack(side="left")
-                ghost_button(parent, "+",
-                             lambda: var.set(var.get() + 1)).pack(side="left", padx=3)
-
-            stepper(inner, "Posts", posts_var)
-            tk.Frame(inner, bg="#f8fafc", width=18).pack(side="left")
-            stepper(inner, "Reels", reels_var)
-            check_square(inner, ad_var, bg="#f8fafc").pack(
-                side="left", padx=(14, 4))
-            label(inner, "Ad running", bg="#f8fafc").pack(side="left")
-            check_square(inner, rep_var, bg="#f8fafc").pack(
-                side="left", padx=(14, 4))
-            label(inner, "Report sent", bg="#f8fafc").pack(side="left")
-
-            def save_counts(client=client, pv=posts_var, rv=reels_var,
-                            av=ad_var, rpv=rep_var):
+            def save_extra(client=client, av=ad_var, rpv=rep_var,
+                           ne=notes_entry):
                 old = get_day_work(data, sel_iso, client["id"])
-                set_day_work(data, sel_iso, client["id"], pv.get(), rv.get(),
-                             av.get(), rpv.get(), old["notes"])
+                set_day_work(data, sel_iso, client["id"], old["posts"],
+                             old["reels"], av.get(), rpv.get(), ne.get())
                 save_data(data)
-                set_status(f"Saved {client.get('name','')} work for {sel_iso}.")
-                show_view("planner")
+                set_status(f"Saved {client.get('name','')} for {sel_iso}.")
+                refresh_status()
 
-            big_button(inner, "Save", save_counts, bg=INK).pack(side="right")
+            check_square(extra, ad_var, bg="#f8fafc").pack(
+                side="left", padx=(0, 4))
+            label(extra, "Ad running", bg="#f8fafc").pack(side="left")
+            check_square(extra, rep_var, bg="#f8fafc").pack(
+                side="left", padx=(16, 4))
+            label(extra, "Report sent", bg="#f8fafc").pack(side="left")
+            label(extra, "Notes:", font=F_SMALL_B, bg="#f8fafc").pack(
+                side="left", padx=(16, 4))
+            notes_entry.pack(side="left", expand=True, fill="x")
+            big_button(extra, "Save", save_extra, bg=INK).pack(
+                side="left", padx=(10, 0))
+            if w["posts"] or w["reels"]:
+                label(panel, f"Old counts on this day: {w['posts']} posts, "
+                             f"{w['reels']} reels (used only when no "
+                             "platform ticks).",
+                      font=F_SMALL, fg=MUTED, bg="#f8fafc").pack(
+                          anchor="w", padx=14, pady=(0, 10))
         tk.Frame(body, bg=BG, height=16).pack()
 
     def shift_month(delta):
@@ -1643,7 +1953,10 @@ def build_gui():
             stats = tk.Frame(result, bg=WHITE)
             stats.pack(fill="x", padx=16, pady=(0, 12))
             for i, (title, value, colour) in enumerate([
-                    ("Posts", t["posts"], BLUE), ("Reels", t["reels"], TEAL),
+                    ("Total Uploads", t.get("uploads", 0), BLUE),
+                    ("Reels", t["reels"], TEAL),
+                    ("Images", t.get("images", 0), "#e1306c"),
+                    ("Carousels", t.get("carousels", 0), "#7c3aed"),
                     ("Ad Days", t["ad_days"], ACCENT_DARK),
                     ("Work Days", t["work_days"], GREEN)]):
                 cell = tk.Frame(stats, bg="#f8fafc", highlightbackground=BORDER,
