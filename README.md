@@ -1,5 +1,14 @@
 # Client Work Manager — Skills with Hamid
 
+## v1.1.1 mein naya kya hai
+
+- **Update download fix:** update ab `ClientWorkManager_v<version>.exe` naam
+  se download hota hai. Pehle wo chalti hui app ke hi naam par save hota
+  tha, jisay Windows lock kar deta tha — is liye "Update download nahi ho
+  saka" aata tha. Ab ye masla khatam hai.
+- Download fail ho to asal wajah screen par show hogi, aur browser se
+  download karne ka option bhi milega.
+
 ## v1.1.0 mein naya kya hai
 
 - **Naya dashboard look:** left sidebar mein Skills with Hamid ka logo,
